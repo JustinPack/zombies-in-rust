@@ -1,0 +1,21 @@
+[package]
+name = "zrn_server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zrn_application = { path = "../zrn_application" }
+zrn_native_methods = { path = "../zrn_native_methods" }
+zrn_network = { path = "../zrn_network" }
+zrn_simulation = { path = "../zrn_simulation" }
+zrn_terrain = { path = "../zrn_terrain" }
+zrn_terrain_file = { path = "../zrn_terrain_file" }
+zrn_transport = { path = "../zrn_transport" }
+zrn_world = { path = "../zrn_world" }
+miniz_oxide.workspace = true
+crc32fast.workspace = true
+mlua.workspace = true
+raknet-rust.workspace = true
+ring.workspace = true
+tokio.workspace = true
+zeroize.workspace = true

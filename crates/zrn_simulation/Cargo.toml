@@ -1,0 +1,8 @@
+[package]
+name = "zrn_simulation"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zrn_network = { path = "../zrn_network" }
+zrn_world = { path = "../zrn_world" }

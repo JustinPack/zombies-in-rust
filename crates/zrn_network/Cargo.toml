@@ -1,0 +1,7 @@
+[package]
+name = "zrn_network"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+

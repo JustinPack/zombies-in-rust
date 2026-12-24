@@ -1,0 +1,398 @@
+//! Protocol order is independent from connection ownership. Login only opens
+//! the lobby. Neither a content match nor a character form activates a player.
+use super::*;
+use crate::application::Authorization;
+use crate::outbox::MovementStatus;
+use crate::player::MovementPolicy;
+use crate::session::PeerAddr;
+
+impl Record {
+    /// Only the account's primary local slot has a durable save.
+    /// The peer can request a slot but cannot supply the lookup key.
+    fn load_network_character(
+        &mut self, app: &mut Application, who: Identity, slot: u8,
+    ) -> io::Result<Option<(&StockProfile, bool)>> {
+        if self.account.owner != who.owner || slot > 3 {
+            return Err(io::Error::other("invalid profile binding"));
+        }
+        if slot != 0 { return Ok(None); }
+        let Some(profile) = self.profile.as_mut() else { return Ok(None) };
+        if !profile.body.is_empty() {
+            let dead = survival::dead(&profile.body)?;
+            return Ok(Some((profile, dead)));
+        }
+        let body = app.wake_stock_player(who.owner, profile.position.tile())?;
+        let dead = match survival::dead(&body) {
+            Ok(value) => value,
+            Err(err) => {
+                app.sleep_stock_player(who.owner);
+                return Err(err);
+            }
+        };
+        profile.body = body;
+        Ok(Some((profile, dead)))
+    }
+}
+
+impl WorldHost<'_> {
+    pub(super) fn handle(&mut self, p: &mut Peer, frame: &[u8], ms: u64) -> io::Result<bool> {
+        let Some(id) = p.id else {
+            return Ok(false);
+        };
+        let record = self.records.get_mut(&id.owner).expect("verified account");
+        let assets = &self.pack.assets;
+        let loading = matches!(p.phase, Phase::Loading);
+        let active = matches!(p.phase, Phase::Active { .. });
+        if !active {
+            if let &[0x86, 0, 4, slot @ 0..=3] = frame {
+                if p.slots & (1 << slot) != 0 {
+                    return Ok(false);
+                }
+                let (mut saved, dead) = match record.load_network_character(&mut self.app, id, slot)? {
+                    Some((profile, dead)) => (Some(profile.clone()), dead),
+                    None => (None, false),
+                };
+                if let Some(profile) = &mut saved {
+                    if let Some(inventory) = &self.inventory {
+                        inventory.project(id.owner, &mut profile.body)?;
+                    } else {
+                        p.known_keys =
+                            inventory::project_issued(self, id.owner, &mut profile.body)?;
+                    }
+                }
+                if slot==0 && let Some(choice)=p.respawn {
+                    if !dead || !self.respawn_current(id.owner,choice) {return Ok(false)}
+                    if let Some(profile)=&mut saved {profile.position=choice.place}
+                }
+                let username = &self.records[&id.owner].account.name;
+                let reply = if dead {
+                    stock::saved_profile(slot, username, saved, true)
+                } else {
+                    stock::player_profile(slot, username, saved)
+                };
+                let Some(reply) = reply else {
+                    return Ok(false);
+                };
+                p.slots |= 1 << slot;
+                p.out.push_back(reply);
+                return Ok(true);
+            }
+        }
+        if let Some((kind, id)) = stock::request(frame) {
+            if kind == 4 && id <= p.file {
+                return Ok(p.lobby_data.acknowledge(id, &mut p.out, ms));
+            }
+            if (loading || active && id == 5)
+                && kind == 1
+                && !p.lobby_data.pending()
+                && id == p.file + 1
+                && (id != 5 || p.checked)
+                && match id {
+                    4 => self.public_map.lobby(assets, p),
+                    5 => self.visits.send_visits(assets, &self.controls, p),
+                    _ => assets.lobby_file(id, p),
+                }
+            {
+                p.file = id;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if loading && p.file == 4 && !p.lobby_data.pending() && !p.checked && assets.checksums_match(frame) {
+            let center = match &record.profile {
+                Some(profile) => profile.position,
+                None => position(PREPARED_SPAWN)?,
+            };
+            p.downloads.loading(p.respawn.map_or(center,|r|r.place));
+            p.checked = true;
+            p.out.push_back(stock::CHECKSUM_MATCH.to_vec());
+            return Ok(true);
+        }
+        if !p.checked || !(loading || active) {
+            return Ok(false);
+        }
+        match frame {
+            [0x86, 0, 194] if p.extras & 1 == 0 => {
+                p.extras |= 1;
+                return Ok(true);
+            } // no room overlays in this bake
+            [0x86, 1, 38] if p.extras & 2 == 0 => {
+                p.extras |= 2;
+                p.out.push_back(wave::radio_snapshot(assets, &self.clock));
+                return Ok(true);
+            }
+            [0x86, 0, 218] if p.extras & 4 == 0 => {
+                p.extras |= 4;
+                p.out.push_back(assets.fishing_state());
+                return Ok(true);
+            }
+            [0x86, 0, 41, b @ ..] => {
+                let Some(refused) = p.downloads.receive(b, &self.map, ms) else {
+                    return Ok(false);
+                };
+                // Capacity pressure is retryable, not a malformed request.
+                for ids in refused.chunks(240) {
+                    let mut reply = crate::server::network_frame::PacketKind::ChunkNotReady.start_packet();
+                    reply.extend((ids.len() as u32).to_be_bytes());
+                    for id in ids {
+                        reply.extend(id.to_be_bytes());
+                    }
+                    p.notify(reply);
+                }
+                return Ok(true);
+            }
+            [0x86, 0, 42, b @ ..] => {
+                let pinned = p.downloads.pinned();
+                if p.downloads.cancel(b).is_none() {
+                    return Ok(false);
+                }
+                if pinned && !p.downloads.pinned() {
+                    self.reconcile(p);
+                }
+                return Ok(true);
+            }
+            _ => (),
+        }
+        if p.downloads.completed == 0 {
+            return Ok(false);
+        }
+        if let [0x86, 0, 5, body @ ..] = frame {
+            if !loading || p.file != 5 || p.lobby_data.pending() || p.created.is_some() {
+                return Ok(false);
+            }
+            if matches!(record.load_network_character(&mut self.app, id, 0)?, Some((_, false))) {
+                return Ok(false);
+            }
+            let Some(mut reply) = self.pack.starter.create(body) else {
+                return Ok(false);
+            };
+            if !(128..=65536).contains(&(reply.len() - 4)) {
+                return Ok(false);
+            }
+            starter::personalize(&mut reply[4..], id)
+                .ok_or_else(|| io::Error::other("unsupported stock starter kit"))?;
+            let mut issued = reply.split_off(4);
+            if survival::dead(&issued)? {
+                return Err(io::Error::other("nonliving starter character"));
+            }
+            // Reuse the same physical inventory and save. The server-selected
+            // replacement square is provisional until the admission transaction.
+            if let Some(prior) = &record.profile {
+                let target=p.respawn.map_or(prior.position,|choice|choice.place);
+                for (at, value) in [10, 14, 18].into_iter().zip(target.center()) {
+                    issued[at..at + 4].copy_from_slice(&value.to_be_bytes());
+                }
+            }
+            let mut projected = issued.clone();
+            if let Some(inventory) = &self.inventory {
+                inventory.project(id.owner, &mut projected)?;
+            } else {
+                p.known_keys = inventory::project_issued(self, id.owner, &mut projected)?;
+            }
+            p.created = Some(issued);
+            reply.extend(projected);
+            p.out.push_back(reply);
+            return Ok(true);
+        }
+        if record.profile.is_none() && p.created.is_none() {
+            return Ok(false);
+        }
+        if let [0x86,0,100,payload @ ..]=frame {
+            let Some((client,_))=crate::server::network_frame::PacketKind::decode_time_sync(payload)
+                else {return Ok(false)};
+            let reply=crate::server::network_frame::PacketKind::record_time_sync(
+                client,ms.saturating_mul(1_000_000) as i64,
+            );
+            if let Some(f) = p.out.iter_mut().find(|f| f.starts_with(&[0x86, 0, 100])) {
+                *f = reply;
+            } else if p.out.len() < 32 {
+                p.out.push_back(reply);
+            }
+            return Ok(true);
+        }
+        if !p.done {
+            return Ok(false);
+        }
+        let pos = match &record.profile {
+            Some(profile) => profile.position,
+            None => position(PREPARED_SPAWN)?,
+        };
+        match frame {
+            [0x86, 0, 209, 0, b @ ..] => return Ok(b.len() == 12),
+            [0x86, 0, 134, b @ ..] => return Ok(inventory::nearby_container(b, pos)),
+            &[0x86, 0, 6, 0, range, 0] if loading => {
+                if record.profile.as_ref().is_some_and(|profile| profile.body.is_empty()) {
+                    let _ = record.load_network_character(&mut self.app, id, 0)?;
+                }
+                let target=p.respawn.map_or(pos,|choice|choice.place);
+                return self.enter(p,target,range)
+            }
+            _ => (),
+        }
+        let Phase::Active {
+            admission,
+            range,
+            moved_at,
+        } = &mut p.phase
+        else {
+            return Ok(false);
+        };
+        if matches!(frame, [0x86, 0, 13 | 14, ..]) {
+            let elapsed_ms = moved_at.map_or(u64::MAX, |t| ms.saturating_sub(t));
+            let sill = p.climb.and_then(|c| c.ready(&self.doors, &p.downloads, ms));
+            // A five-tile movement window touches at most two chunks per axis.
+            let mut received = [None; 4];
+            let (x, y, _) = pos.tile();
+            let mut n = 0;
+            for cx in (x - 2).div_euclid(8)..=(x + 2).div_euclid(8) {
+                for cy in (y - 2).div_euclid(8)..=(y + 2).div_euclid(8) {
+                    if p.downloads.received_chunk((cx, cy)) {
+                        received[n] = Some((cx, cy));
+                        n += 1;
+                    }
+                }
+            }
+            let Ok(result) = self.app.handle_movement(
+                admission,
+                frame,
+                ms,
+                MovementPolicy::Stock {
+                    excluded:if assets.settings.safehouse_trespass {0} else {
+                        self.safehouses.excluded_tiles(id.owner,pos.tile(),assets.settings.safehouse_disable_connected)
+                    },
+                    elapsed_ms,
+                    sill,
+                    received,
+                },
+            ) else {
+                return Ok(false);
+            };
+            if !matches!(result.status, MovementStatus::NoOp { .. }) {
+                p.climb = None;
+            }
+            p.motion = survival::Motion::accepted(&frame[3..], result.status);
+            if let MovementStatus::Moved { to, .. } = result.status {
+                let pos = standing(&self.app, to)?;
+                self.app
+                    .checkpoint(admission)
+                    .map_err(|e| io::Error::other(format!("move checkpoint: {e:?}")))?;
+                record.profile.as_mut().expect("active profile").position = pos;
+                p.moves += 1;
+                *moved_at = Some(ms);
+                let promoted = p.downloads.recenter(&self.map, pos, *range);
+                p.loaded_cells.recenter_cells(&self.map,pos.x,pos.y,*range);
+                p.loaded_cells.enqueue_cells(&mut p.out);
+                self.storage.prune_evicted(p);
+                if promoted {
+                    self.reconcile(p);
+                }
+            }
+            return Ok(true);
+        }
+        if p.out.len() > 256 {
+            return Ok(false);
+        }
+        Ok(match frame {
+            [0x86, 0, 216, b @ ..] => self.map.objects(&mut p.downloads, b),
+            [0x86, 0, 198, ..] => {
+                frame.len() <= 2048
+                    && stock::command_name(frame).as_deref() == Some("ISLogSystem.writeLog")
+            }
+            [0x86, 0, 208] => true,
+            // These notifications are not yet replicated. Never
+            // install a client-proposed skill, item or device.
+            [0x86, 0, 210, 0, b @ ..] => {
+                (4..=132).contains(&b.len())
+                    && b.len().is_multiple_of(4)
+                    && u32::from_be_bytes(b[..4].try_into().unwrap()) as usize == b.len() / 4 - 1
+            }
+            [0x86, 1, 41, 0, b @ ..] => b.len() == 20,
+            [0x86, 1, 37, _, _, _, _, 0..=1, 0..=1] => true,
+            [0x86, 0, 87, b @ ..] if (18..=512).contains(&b.len()) => {
+                let coord = |i: usize| f32::from_be_bytes(b[i..i + 4].try_into().unwrap());
+                let near = (coord(8) - pos.z).abs() < 1.0
+                    && (coord(0) - f32::from(pos.x)).abs() < 2.
+                    && (coord(4) - f32::from(pos.y)).abs() < 2.;
+                if near && pos.z.fract() == 0.0 {
+                    climb::Climb::begin(p, &self.doors, b, pos, ms);
+                    if p.climb.is_some() {
+                        p.cancel_action(true);
+                    }
+                } else {
+                    p.climb = None;
+                }
+                near
+            }
+            _ => false,
+        })
+    }
+
+    fn enter(&mut self, p: &mut Peer, pos: Position, range: u8) -> io::Result<bool> {
+        let Some(ready) = self.map.readiness(pos.x, pos.y, range) else {
+            return Ok(false);
+        };
+        if !p.downloads.has_center() {
+            return Ok(false);
+        }
+        let id = p.id.expect("verified peer");
+        if let Some(prior) = &self.records[&id.owner].profile
+            && survival::dead(&prior.body)? != p.created.is_some()
+        {
+            return Ok(false);
+        }
+        if let Some(choice)=p.respawn
+            && (p.created.is_none() || pos!=choice.place || !self.respawn_current(id.owner,choice)
+                || !p.downloads.received_chunk((i32::from(pos.x).div_euclid(8),i32::from(pos.y).div_euclid(8))))
+        {return Ok(false)}
+        let bound=self.records[&id.owner].profile.as_ref().map_or(pos,|prior|prior.position);
+        let Ok(entry) = self.app.admit(
+            PeerAddr(p.link.addr.to_string()),
+            Authorization::Principal(id.owner),
+        ) else {
+            return Ok(false);
+        };
+        if entry.slot >= self.pack.assets.settings.capacity
+            || standing(&self.app, entry.tile)? != bound
+        {
+            let _ = self.app.disconnect(&entry.admission);
+            return Err(io::Error::other(
+                "stock position or slot disagrees with authoritative world",
+            ));
+        }
+        if let Some(body) = p.created.take() {
+            if let Some(prior) = &self.records[&id.owner].profile {
+                let change=if p.respawn.is_some() {
+                    self.app.replace_at(&entry.admission,bound.tile(),pos.tile(),&prior.body,&body)
+                } else {
+                    self.app.store().update_characters([(id.owner,prior.body.as_slice(),body.as_slice())])
+                        .map_err(io::Error::other)
+                };
+                if let Err(error)=change {
+                    let _=self.app.disconnect(&entry.admission);
+                    return Err(error)
+                }
+            } else {
+                self.app
+                    .commit_player(&entry.admission, Some(&body))
+                    .map_err(|e| io::Error::other(format!("first entry: {e:?}")))?;
+            }
+            self.records.get_mut(&id.owner).unwrap().profile = Some(StockProfile {
+                position: pos,
+                body,
+            });
+        }
+        p.respawn=None;
+        p.downloads.recenter(&self.map, pos, range);
+        p.entries += 1;
+        p.phase = Phase::Active {
+            admission: entry.admission,
+            range,
+            moved_at: None,
+        };
+        p.loaded_cells=terrain::ClientCells::entry(pos.x,pos.y,range,ready);
+        p.loaded_cells.enqueue_cells(&mut p.out);
+        stock::enqueue_entry_chat(&mut p.out);
+        p.out.push_back(self.connected(id, true)?);
+        Ok(true)
+    }
+}

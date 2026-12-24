@@ -1,0 +1,7 @@
+[package]
+name = "zrn_native_methods"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mlua.workspace = true

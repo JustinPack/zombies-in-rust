@@ -1,0 +1,9 @@
+[package]
+name = "zrn_world"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zrn_network = { path = "../zrn_network" }
+miniz_oxide.workspace = true
+slotmap.workspace = true

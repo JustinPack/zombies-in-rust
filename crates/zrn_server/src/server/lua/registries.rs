@@ -1,0 +1,8692 @@
+//! VM-owned named registries. The identifiers are declaration-ordered, distinct
+//! from the world's numeric item IDs. Load large tables only on first lookup.
+use super::{ChunkMode, Lua, Table};
+
+pub(super) fn install(lua: &Lua, api: &Table) -> mlua::Result<()> {
+    let catalog = lua.create_table_with_capacity(CATALOG.len(), 0)?;
+    for &(class, symbol, name, visible, text) in CATALOG {
+        let entry = lua.create_table_with_capacity(5, 0)?;
+        entry.raw_set(1, class)?;
+        entry.raw_set(2, symbol)?;
+        entry.raw_set(3, name)?;
+        entry.raw_set(4, visible)?;
+        entry.raw_set(5, text)?;
+        catalog.raw_push(entry)?;
+    }
+    let tokens = lua.load(TOKEN_METHODS).set_mode(ChunkMode::Text).into_function()?;
+    lua.load(REGISTRY).set_mode(ChunkMode::Text)
+        .call::<()>((catalog, tokens, api.clone(),SUPPLIERS))
+}
+
+const TOKEN_METHODS: &str = r#"
+local kind,view,classes,covers=...
+local origin=ResourceLocation.of
+local tokens={}
+local m={}
+local prefix={
+    Catalogue='IGUI_',Letter='IGUI_',Doodle='IGUI_Photo_',DoodleKids='IGUI_Photo_',
+    Locket='IGUI_Photo_',Photo='IGUI_Photo_',Postcard='IGUI_Photo_',RpgManual='IGUI_RPG_',
+    Newspaper='IGUI_NewspaperTitle_',OldNewspaper='IGUI_NewspaperTitle_',PetName='IGUI_PetName_',
+    ComicBook='IGUI_ComicTitle_'
+}
+local function label(self) return tokens[self].name end
+local function title(s) return 'Print_Media_'..s..'_title' end
+local function info(s) return 'Print_Media_'..s..'_info' end
+local function body(s) return 'Print_Text_'..s..'_info' end
+if prefix[kind] then
+    function m:getTranslationKey() return prefix[kind]..label(self) end
+end
+if kind=='Flier' or kind=='Brochure' then
+    function m:getTranslationKey() return title(label(self)) end
+    function m:getTranslationInfoKey() return info(label(self)) end
+    function m:getTranslationTextKey() return body(label(self)) end
+elseif kind=='Newspaper' then
+    function m:getTitle(issue) return title(issue) end
+    function m:getTranslationInfoKey(issue) return info(issue) end
+    function m:getTranslationTextKey(issue) return body(issue) end
+    function m:getIssues() return tokens[self].issues end
+elseif kind=='ComicBook' then
+    function m:getIssues() return tokens[self].issues end
+    function m:isInPrint() return tokens[self].printing end
+elseif kind=='Book' then
+    function m:translationKey() return 'IGUI_BookTitle_'..label(self) end
+    function m:cover() return tokens[self].cover end
+    function m:bookSubjects() return tokens[self].subjects end
+elseif kind=='Magazine' then
+    function m:translationKey() return 'IGUI_MagazineTitle_'..label(self) end
+    function m:firstYear() return tokens[self].year end
+    function m:subjects() return tokens[self].subjects end
+elseif kind=='ContainerType' then
+    function m:getTranslationName() return 'IGUI_ContainerTitle_'..label(self) end
+elseif kind=='GameMode' then
+    function m:getTitle() return 'UI_NewGame_'..label(self) end
+    function m:getDescription() return self:getTitle()..'_desc' end
+    function m:getThumbnail() return 'media/ui/playstyleIcons/'..label(self)..'.png' end
+    function m:getVideo() return label(self)..'.bik' end
+elseif kind=='Job' then
+    function m:translationKey() return 'IGUI_'..label(self) end
+elseif kind=='Business' then
+    function m:getTranslation() return 'IGUI_'..label(self) end
+elseif kind=='MagazineSubject' then
+    m.key=label
+elseif kind=='MetaRecipe' or kind=='SeasonRecipe' then
+    m.getTranslationName=label
+    function m:getRegistryId() return tokens[self].location end
+end
+if kind=='KeybindId' then m.getId=label end
+local qualified=kind=='TilePropertyKey' or kind=='MetaRecipe' or kind=='SeasonRecipe' or kind=='BookSubject'
+    or kind=='MagazineSubject' or kind=='ContainerType'
+if kind=='SoundKey' then
+    function m:getSoundName() return label(self) end
+    m.toString=m.getSoundName
+elseif kind=='GameMode' or kind=='KeybindId' then m.toString=label
+elseif kind~='Job' then
+    function m:toString()
+        local location=tokens[self].location
+        if qualified then return location:toString() end
+        return location:getPath()
+    end
+end
+local mt={__index=m,__metatable=false,__tostring=m.toString}
+local sharedSubjects={}
+local function publication(state,detail,...)
+    local subjects
+    if type(detail)=='string' then
+        local descriptor,keys=detail:match('^([^,]+),?(.*)$')
+        detail=kind=='Book' and covers[descriptor] or tonumber(descriptor)
+        subjects=sharedSubjects[keys]
+        if not subjects then
+            local catalog,values=classes[kind..'Subject'],{}
+            for field in keys:gmatch('[^,]+') do
+                values[#values+1]=assert(catalog[field],'unknown subject')
+            end
+            subjects=view(values)
+            sharedSubjects[keys]=subjects
+        end
+    else
+        local values={...}
+        for i,subject in ipairs(values) do
+            local registry=kind=='Book' and Registries.BOOK_SUBJECT or Registries.MAGAZINE_SUBJECT
+            assert(registry:getLocation(subject),'unknown subject')
+            for j=1,i-1 do assert(subject~=values[j],'duplicate subject') end
+        end
+        subjects=view(values)
+    end
+    state.subjects=subjects
+    if kind=='Book' then
+        assert(detail==covers.HARDCOVER or detail==covers.SOFTCOVER or detail==covers.BOTH)
+        state.cover=detail
+    else
+        assert(type(detail)=='number' and detail%1==0)
+        state.year=detail
+    end
+end
+return function(name,detail,...)
+    local printing=...
+    local state={name=name}
+    if kind~='SoundKey' or name~='' then state.location=origin(name) end
+    if kind=='Book' or kind=='Magazine' then
+        publication(state,detail,...)
+    elseif kind=='GameMode' then
+        state.displayed=detail==true or detail=='true'
+    elseif kind=='Newspaper' then
+        if type(detail)=='string' then
+            local issues={}
+            for issue in detail:gmatch('[^,]+') do issues[#issues+1]=issue end
+            state.issues=view(issues)
+        else
+            assert(type(detail)=='table' and detail.size,'issue list required')
+            state.issues=detail
+        end
+    elseif kind=='ComicBook' then
+        if type(detail)=='string' then
+            local count,flag=detail:match('^(%d+),(%a+)$')
+            detail,printing=tonumber(count),flag=='true'
+        end
+        assert(type(detail)=='number' and detail%1==0 and type(printing)=='boolean')
+        state.issues,state.printing=detail,printing
+    end
+    local token=setmetatable({},mt)
+    tokens[token]=state
+    return token,state.location
+end
+"#;
+
+const REGISTRY: &str = r#"
+local rows,tokenFactory,api,bindings=...
+local suppliers={}
+for kind,field in bindings:gmatch('(%w+) ([%w_]+)') do
+    local key=field
+    suppliers[kind]=function(class) return rawget(class,key) end
+end
+local parse,attach,asString=ResourceLocation.of,setmetatable,tostring
+local function view(items)
+    local values={}
+    function values:size() return #items end
+    function values:get(i) return items[i+1] end
+    function values:isEmpty() return #items==0 end
+    function values:contains(value)
+        for i=1,#items do if items[i]==value then return true end end
+        return false
+    end
+    function values:iterator()
+        local i,n=0,#items
+        return {hasNext=function() return i<n end,
+                next=function()
+                    assert(n==#items and i<n,'invalid registry iterator')
+                    i=i+1
+                    return items[i]
+                end}
+    end
+    return values
+end
+
+local function registry(name)
+    local values,keys,objects,locations={},{},{},{}
+    local valueView,keyView=view(values),view(keys)
+    local initialize
+    local function ready()
+        if initialize then
+            local load=initialize
+            initialize=nil
+            load()
+        end
+    end
+    local function add(id,value)
+        local key=asString(id)
+        assert(not locations[value] and not objects[key],'duplicate registration in '..name)
+        values[#values+1],keys[#keys+1]=value,id
+        locations[value],objects[key]=id,value
+        return value
+    end
+    local methods={}
+    function methods:getLocation(value) ready(); return locations[value] end
+    function methods:get(id) ready(); return objects[asString(id)] end
+    function methods:contains(id) return self:get(id)~=nil end
+    function methods:values() ready(); return valueView end
+    function methods:keys() ready(); return keyView end
+    function methods:iterator() return self:values():iterator() end
+    function methods:toString() ready(); return 'Registry{'..name..', size='..#values..'}' end
+    local r=attach({},{__index=methods,__tostring=methods.toString,__metatable=false})
+    return r,add,function(f) initialize=f end,ready
+end
+Registry={new=function(name) local r=registry(name); return r end}
+local root,addRegistry=registry('registry')
+Registries={REGISTRY=root}
+local classes,covers={},{}
+for n,key in ipairs({'HARDCOVER','SOFTCOVER','BOTH'}) do
+    local id,index=key,n-1
+    local entry={}
+    function entry:name() return id end
+    function entry:ordinal() return index end
+    function entry:matches(other)
+        return self==covers.BOTH or other==covers.BOTH or self==other
+    end
+    entry.toString=entry.name
+    covers[id]=attach(entry,{__tostring=entry.name,__metatable=false})
+end
+local function load(row)
+    local kind,symbol,name,exposed,data=unpack(row)
+    local r,add,defer,ready=registry(name)
+    Registries[symbol]=addRegistry(parse(name),r)
+    local existing=kind=='ItemType' or kind=='ItemTag' or kind=='ItemBodyLocation'
+        or kind=='CharacterTrait' or kind=='CharacterProfession' or kind=='MoodleType'
+    local class=existing and assert(rawget(_G,kind)) or {}
+    classes[kind]=class
+    local construct=not existing and tokenFactory(kind,view,classes,covers)
+    local original=class.register
+    local cached
+    if kind=='SoundKey' then
+        class.EMPTY=construct('')
+        cached={}
+        -- Resolve a frequently used ambient name without spending the
+        -- operator's instruction allowance on the rest of the registry.
+        function api.soundKeyName(field)
+            if not field then return end
+            local token=rawget(class,field)
+            if not token then
+                local pair=cached[field]
+                if not pair then
+                    local label=assert(data:match('\n%s*'..field..'|([%w_]+)'),'missing sound key')
+                    pair={construct(label)}
+                    cached[field]=pair
+                end
+                token=pair[1]
+            end
+            return token:getSoundName()
+        end
+    end
+    defer(function()
+        for line in data:gmatch('%S[^\r\n]*') do
+            if existing then
+                local field=line:match('^%s*([%w_]+)%s*$')
+                local token=assert(rawget(class,field),kind..' missing identifier')
+                add(parse(asString(token)),token)
+            else
+                local field,label,detail=line:match('^%s*([%w_]+)|([^|]+)|?(.*)$')
+                local token,id
+                if cached and cached[field] then
+                    token,id=unpack(cached[field])
+                    cached[field]=nil
+                else token,id=construct(label,detail) end
+                rawset(class,field,add(id,token))
+            end
+        end
+        -- Resolve the supplier once on materialization. It must
+        -- return a member of this particular registry.
+        local first=assert(suppliers[kind](class),'missing registry bootstrap field')
+        assert(r:getLocation(first),'unregistered bootstrap member')
+    end)
+    if not existing then
+        function class.get(id) return r:get(id) end
+        attach(class,{__index=function(self,key) ready(); return rawget(self,key) end,__metatable=false})
+        if exposed then rawset(_G,kind,class) end
+    end
+    function class.register(label,...)
+        ready()
+        local id=parse(label)
+        assert(id:getNamespace()~='base','reserved namespace')
+        assert(not r:contains(id),'duplicate registry key')
+        if original then return add(id,original(label,...)) end
+        local token,location=construct(label,...)
+        return add(location,token)
+    end
+end
+for _,row in ipairs(rows) do load(row) end
+local methods=api.itemMethods
+function methods:getCoverType()
+    local hard=self:hasTag(ItemTag.HARDCOVER,ItemTag.HOLLOW_BOOK,ItemTag.FANCY_BOOK)
+    local soft=self:hasTag(ItemTag.SOFTCOVER)
+    if hard==soft then return covers.BOTH end
+    return hard and covers.HARDCOVER or covers.SOFTCOVER
+end
+local function subjectList(item,field,registry)
+    local s=item:getScriptItem()
+    if not s then return ArrayList.new() end
+    local values=s[field]
+    if not values then
+        values=ArrayList.new()
+        local encoded=s[16] and s[16][field] or ''
+        for id in encoded:gmatch('[^;]+') do
+            local subject=registry:get(parse(id))
+            if subject then values:add(subject) end
+        end
+        s[field]=values
+    end
+    return values
+end
+function methods:getBookSubjects()
+    return subjectList(self,'bookSubjects',Registries.BOOK_SUBJECT)
+end
+function methods:getMagazineSubjects()
+    return subjectList(self,'magazineSubjects',Registries.MAGAZINE_SUBJECT)
+end
+-- The record constructor copies the input, then sorts the caller's list.
+-- Preserve that order of operations for repeated lookups through one script.
+local criteria={}
+local function location(subject)
+    return Registries.BOOK_SUBJECT:getLocation(subject):toString()
+end
+local function comparison(a,b)
+    local x,y=location(a),location(b)
+    if x==y then return 0 end
+    return x<y and -1 or 1
+end
+local function criteriaKey(cover,subjects)
+    local copy=ArrayList.new()
+    copy:addAll(subjects)
+    subjects:sort(comparison)
+    return attach({kind=cover,list=copy},{__index=criteria,__metatable=false,__tostring=criteria.toString})
+end
+function criteria:cover() return self.kind end
+function criteria:subjects() return self.list end
+function criteria:equals(other)
+    if self==other then return true end
+    if type(other)~='table' or other.kind~=self.kind or other.equals~=criteria.equals
+        or self.list:size()~=other.list:size() then return false end
+    for i=0,self.list:size()-1 do if self.list:get(i)~=other.list:get(i) then return false end end
+    return true
+end
+function criteria:hashCode()
+    local h=1
+    for i=0,self.list:size()-1 do
+        local id=Registries.BOOK_SUBJECT:getLocation(self.list:get(i))
+        h=(h*31+id:hashCode())%4294967296
+    end
+    h=(self.kind:ordinal()*31+h)%4294967296
+    return h<2147483648 and h or h-4294967296
+end
+function criteria:toString()
+    local names={}
+    for i=0,self.list:size()-1 do names[i+1]=self.list:get(i):toString() end
+    return 'CoverAndSubjects[cover='..self.kind:name()..', subjects=['..table.concat(names,', ')..']]'
+end
+local bookCache,magazineCache={},{}
+local bookCount,magazineCount=0,0
+local function byCover(key,books)
+    local selection,allowed=ArrayList.new(),{}
+    local subjects,cover=key:subjects(),key:cover()
+    for i=0,subjects:size()-1 do allowed[subjects:get(i)]=true end
+    for i=0,books:size()-1 do
+        local book=books:get(i)
+        if book:cover():matches(cover) then
+            local tags=book:bookSubjects()
+            for j=0,tags:size()-1 do
+                if allowed[tags:get(j)] then selection:add(book) break end
+            end
+        end
+    end
+    return selection
+end
+function classes.Book.getBooksByCoverAndSubjects(item)
+    local key=criteriaKey(item:getCoverType(),item:getBookSubjects())
+    local books=Registries.BOOK:values()
+    if books:size()~=bookCount then bookCache,bookCount={},books:size() end
+    local index=key:hashCode()
+    local bucket=bookCache[index]
+    if bucket then
+        for _,row in ipairs(bucket) do if row.key:equals(key) then return row.selection end end
+    else
+        bucket={}
+        bookCache[index]=bucket
+    end
+    local selection=byCover(key,books)
+    bucket[#bucket+1]={key=key,selection=selection}
+    return selection
+end
+local function issuesFor(subject,titles)
+    local subset=magazineCache[subject]
+    if subset then return subset end
+    subset=ArrayList.new()
+    for i=0,titles:size()-1 do
+        local issue=titles:get(i)
+        if issue:subjects():contains(subject) then subset:add(issue) end
+    end
+    magazineCache[subject]=subset
+    return subset
+end
+function classes.Magazine.getMagazineBySubject(item)
+    local selection=ArrayList.new()
+    local subjects,titles=item:getMagazineSubjects(),Registries.MAGAZINE:values()
+    if titles:size()~=magazineCount then magazineCache,magazineCount={},titles:size() end
+    for i=0,subjects:size()-1 do
+        selection:addAll(issuesFor(subjects:get(i),titles))
+    end
+    return selection
+end
+api.bookMatches=classes.Book.getBooksByCoverAndSubjects
+api.magazineMatches=classes.Magazine.getMagazineBySubject
+function Registries.getAllRecipeRegistries()
+    local recipes=ArrayList.new()
+    recipes:add(Registries.META_RECIPE)
+    return recipes
+end
+"#;
+
+const SUPPLIERS: &str = r#"
+Book WORLDS_UNLIKELIEST_PLANE_CRASHES
+BookSubject ADVENTURE_NON_FICTION
+Brochure AIRPORT
+Business BEANZ
+Catalogue AA_RON_HUNTING_SUPPLIES
+CharacterProfession BURGLAR
+CharacterTrait ADRENALINE_JUNKIE
+ComicBook BLASTFORCE
+Doodle A_BATTLE
+DoodleKids A_CARTOON_CHARACTER
+Flier A1_HAY
+GameMode APOCALYPSE
+Letter ACCEPTANCE_LETTER
+Locket A_BIRTHDAY_PARTY
+TilePropertyKey ALWAYS_DRAW
+ItemBodyLocation HAT
+ItemTag IS_MEMENTO
+ItemType FOOD
+Job ACCOUNTANT
+Magazine AIR_AND_SPACE_NEWS
+MagazineSubject ART
+MetaRecipe ASSEMBLE_ADVANCED_FRAMEPACK
+MoodleType ENDURANCE
+Newspaper KENTUCKY_HERALD
+OldNewspaper BOWLING_GREEN_POST
+PetName BEN
+Photo A_BABY
+Postcard ALASKA
+RpgManual ADVENTURE_MANAGER_IMAGINATION_RULEBOOK
+SeasonRecipe BARLEY_GROWING_SEASON
+SoundKey ACOUSTIC_GUITAR_BREAK
+ContainerType BARBECUE
+KeybindId FORWARD
+"#;
+
+fn dictionary(kind:&str)->&'static str {
+    CATALOG.iter().find(|row|row.0==kind).map_or("",|row|row.4)
+}
+pub(in crate::server) fn magazine_registry()->(&'static str,&'static str) {
+    (dictionary("MagazineSubject"),dictionary("Magazine"))
+}
+pub(in crate::server) fn subject_registry()->(&'static str,&'static str) {
+    (dictionary("BookSubject"),dictionary("Book"))
+}
+pub(in crate::server) fn publication_registry() -> (&'static str, &'static str, &'static str) {
+    (dictionary("Catalogue"), dictionary("RpgManual"), dictionary("ComicBook"))
+}
+const CATALOG: &[(&str, &str, &str, bool, &str)] = &[
+    ("GameMode", "GAME_MODE", "game_mode", true, r#"
+APOCALYPSE|Apocalypse|true
+OUTBREAK|Outbreak|true
+EXTINCTION|Extinction|true
+RISING|Rising|true
+SANDBOX|Sandbox|true
+CHALLENGES|Challenges|true
+TUTORIAL|Tutorial|false
+MULTIPLAYER|Multiplayer|false
+WINTER_IS_COMING|Winter is Coming|false
+TWENTY_HEIGHT_MINUTES_LATER|28 Minutes Later|false
+TOP_OF_THE_WORLD|Top Of The World|false
+"#),
+    ("TilePropertyKey", "TILE_PROPERTY_KEY", "tile_property_key", false, r#"
+ALWAYS_DRAW|alwaysDraw
+AMBIENT_SOUND|AmbientSound
+ATTACHED_CEILING|attachedCeiling
+ATTACHED_E|attachedE
+ATTACHED_FLOOR|AttachedFloor
+ATTACHED_N|attachedN
+ATTACHED_NW|attachedNW
+ATTACHED_S|attachedS
+ATTACHED_SE|attachedSE
+ATTACHED_SURFACE|attachedSurface
+ATTACHED_TO_GLASS|AttachedToGlass
+ATTACHED_W|attachedW
+ATTACH_TO_STAIRS|attachtostairs
+BED|bed
+BED_TYPE|BedType
+BLOCKS_PLACEMENT|BlocksPlacement
+BLOCK_RAIN|BlockRain
+BLOCK_SIGHT|blocksight
+BLUEPRINT|blueprint
+BURNING|burning
+BURNT_OUT|burntOut
+BURNT_TILE|BurntTile
+BUSH|Bush
+CANT_CLIMB|CantClimb
+CAN_ATTACH_ANIMAL|CanAttachAnimal
+CAN_BE_CUT|canBeCut
+CAN_BE_REMOVED|canBeRemoved
+CAN_BREAK|CanBreak
+CAN_PATH_N|canPathN
+CAN_PATH_W|canPathW
+CAN_SCRAP|CanScrap
+CAR_SLOW_FACTOR|CarSlowFactor
+CHAIR_E|chairE
+CHAIR_N|chairN
+CHAIR_S|chairS
+CHAIR_W|chairW
+CLIMB_SHEET_E|climbSheetE
+CLIMB_SHEET_N|climbSheetN
+CLIMB_SHEET_S|climbSheetS
+CLIMB_SHEET_TOP_E|climbSheetTopE
+CLIMB_SHEET_TOP_N|climbSheetTopN
+CLIMB_SHEET_TOP_S|climbSheetTopS
+CLIMB_SHEET_TOP_W|climbSheetTopW
+CLIMB_SHEET_W|climbSheetW
+CLOSE_SNEAK_BONUS|CloseSneakBonus
+COLLIDE_N|collideN
+COLLIDE_W|collideW
+CONNECT_X|connectX
+CONNECT_Y|connectY
+CONTAINER|container
+CONTAINER_CAPACITY|ContainerCapacity
+CONTAINER_CLOSE_SOUND|ContainerCloseSound
+CONTAINER_OPEN_SOUND|ContainerOpenSound
+CONTAINER_POSITION|ContainerPosition
+CONTAINER_PUT_SOUND|ContainerPutSound
+CONTAINER_TAKE_SOUND|ContainerTakeSound
+CORNER_NORTH_WALL|CornerNorthWall
+CORNER_WEST_WALL|CornerWestWall
+CURTAIN_E|curtainE
+CURTAIN_N|curtainN
+CURTAIN_OFFSET|CurtainOffset
+CURTAIN_S|curtainS
+CURTAIN_SOUND|CurtainSound
+CURTAIN_W|curtainW
+CUSTOM_ITEM|CustomItem
+CUSTOM_NAME|CustomName
+CUTAWAY_HINT|CutawayHint
+CUT_N|cutN
+CUT_W|cutW
+DAMAGED_SPRITE|DamagedSprite
+DIAMOND_FLOOR|diamondFloor
+DOOR_FR_N|doorFrN
+DOOR_FR_W|doorFrW
+DOOR_N|doorN
+DOOR_SOUND|DoorSound
+DOOR_TRANS|doorTrans
+DOOR_W|doorW
+DOOR_WALL_N|DoorWallN
+DOOR_WALL_NW|DoorWallNW
+DOOR_WALL_NW_TRANS|DoorWallNWTrans
+DOOR_WALL_N_TRANS|DoorWallNTrans
+DOOR_WALL_W|DoorWallW
+DOOR_WALL_W_TRANS|DoorWallWTrans
+DOUBLE_DOOR|DoubleDoor
+DOUBLE_DOOR_1|DoubleDoor1
+DOUBLE_DOOR_2|DoubleDoor2
+ENTITY_SCRIPT|EntityScript
+ENTITY_SCRIPT_NAME|EntityScriptName
+EXTERIOR|exterior
+E_OFFSET|Eoffset
+FACING|Facing
+FASCIA_EDGE|FasciaEdge
+FASCIA_EDGE_REVERSIBLE|FasciaEdgeReversible
+FENCE_TYPE_HIGH|FenceTypeHigh
+FENCE_TYPE_LOW|FenceTypeLow
+FIRE_REQUIREMENT|firerequirement
+FLOOR_ATTACHMENT_E|FloorAttachmentE
+FLOOR_ATTACHMENT_N|FloorAttachmentN
+FLOOR_ATTACHMENT_S|FloorAttachmentS
+FLOOR_ATTACHMENT_W|FloorAttachmentW
+FLOOR_HEIGHT|FloorHeight
+FLOOR_HEIGHT_ONE_THIRD|FloorHeightOneThird
+FLOOR_HEIGHT_TWO_THIRDS|FloorHeightTwoThirds
+FLOOR_MATERIAL|FloorMaterial
+FLOOR_OVERLAY|FloorOverlay
+FOOTSTEP_MATERIAL|FootstepMaterial
+FORCED_LOCKED|forcedLocked
+FORCE_AMBIENT|ForceAmbient
+FORCE_FADE|forceFade
+FORCE_LOCKED|forceLocked
+FORCE_RENDER|forceRender
+FORCE_SINGLE_ITEM|ForceSingleItem
+FREEZER|Freezer
+FREEZER_CAPACITY|FreezerCapacity
+FREEZER_POSITION|FreezerPosition
+FUEL_AMOUNT|fuelAmount
+GARAGE_DOOR|GarageDoor
+GENERATOR_SOUND|GeneratorSound
+GENERIC_CRAFTING_SURFACE|GenericCraftingSurface
+GLASS_REMOVED_OFFSET|GlassRemovedOffset
+GRASS_FLOOR|grassFloor
+GRIME_TYPE|GrimeType
+GROUP_NAME|GroupName
+HALF_HEIGHT|halfheight
+HAS_LIGHT_ON_SPRITE|HasLightOnSprite
+HAS_RAINDROP|HasRaindrop
+HAS_RAIN_SPLASHES|HasRainSplashes
+HIDE_WALLS|hidewalls
+HIT_BY_CAR|HitByCar
+HOPPABLE_N|HoppableN
+HOPPABLE_W|HoppableW
+IGNORE_SURFACE_SNAP|IgnoreSurfaceSnap
+INTERIOR|interior
+INTERIOR_SIDE|InteriorSide
+INVISIBLE|invisible
+ISO_TYPE|IsoType
+IS_CLOSED_STATE|IsClosedState
+IS_EAVE|isEave
+IS_FLOOR_ATTACHED|IsFloorAttached
+IS_FRIDGE|IsFridge
+IS_GRID_EXTENSION_TILE|IsGridExtensionTile
+IS_HIGH|IsHigh
+IS_LOW|IsLow
+IS_MIRROR|IsMirror
+IS_MOVE_ABLE|IsMoveAble
+IS_MOVE_ABLE_OBJECT|isMoveAbleObject
+IS_PAINTABLE|IsPaintable
+IS_STACKABLE|IsStackable
+IS_SURFACE_OFFSET|IsSurfaceOffset
+IS_TABLE|IsTable
+IS_TABLE_TOP|IsTableTop
+IS_TRASH_CAN|IsTrashCan
+IS_WATER_COLLECTOR|IsWaterCollector
+ITEM_HEIGHT|ItemHeight
+JUKEBOX|jukebox
+LIGHTSWITCH|lightswitch
+LIGHT_B|lightB
+LIGHT_FILTER_B|LightFilterB
+LIGHT_FILTER_G|LightFilterG
+LIGHT_FILTER_INTENSITY|LightFilterIntensity
+LIGHT_FILTER_MIX|LightFilterMix
+LIGHT_FILTER_R|LightFilterR
+LIGHT_G|lightG
+LIGHT_R|lightR
+LIGHT_RADIUS|LightRadius
+LINKED_LOC_IS|LinkedLocIs
+LINKED_OFFSET|LinkedOffset
+LIVING_ROOM|livingRoom
+MAKE_WINDOW_INVINCIBLE|makeWindowInvincible
+MATERIAL|Material
+MATERIAL_2|Material2
+MATERIAL_3|Material3
+MATERIAL_TYPE|MaterialType
+MICROWAVE|Microwave
+MINIMUM_CAR_SPEED_DMG|MinimumCarSpeedDmg
+MOVEMENT|Movement
+MOVE_TYPE|MoveType
+MOVE_WITH_WIND|MoveWithWind
+NAME|name
+NATURE_FLOOR|natureFloor
+NEVER_CUTAWAY|NeverCutaway
+NO_FREEZER|NoFreezer
+NO_START|noStart
+NO_WALL_LIGHTING|NoWallLighting
+N_OFFSET|Noffset
+OPAQUE_PIXELS_ONLY|OpaquePixelsOnly
+OPEN|open
+OPEN_TILE_OFFSET|OpenTileOffset
+PAINTING_TYPE|PaintingType
+PHYSICS_MESH|PhysicsMesh
+PHYSICS_SHAPE|PhysicsShape
+PICK_UP_LEVEL|PickUpLevel
+PICK_UP_TOOL|PickUpTool
+PICK_UP_WEIGHT|PickUpWeight
+PLACE_TOOL|PlaceTool
+PROPANE_TANK|propaneTank
+RADIO|radio
+RENDER_LAYER|RenderLayer
+ROOF_GROUP|RoofGroup
+SCRAP_SIZE|ScrapSize
+SCRAP_TOOL_USE_OVERRIDE|ScrapToolUseOverride
+SCRAP_USE_SKILL|ScrapUseSkill
+SCRAP_USE_TOOL|ScrapUseTool
+SEAT_MATERIAL|SeatMaterial
+SIGNAL|signal
+SINK_TYPE|SinkType
+SLOPED_SURFACE_DIRECTION|SlopedSurfaceDirection
+SLOPED_SURFACE_HEIGHT_MAX|SlopedSurfaceHeightMax
+SLOPED_SURFACE_HEIGHT_MIN|SlopedSurfaceHeightMin
+SMASHED_TILE_OFFSET|SmashedTileOffset
+SMOKE|smoke
+SNOW_TILE|SnowTile
+SOLID|solid
+SOLID_FLOOR|solidfloor
+SOLID_TRANS|solidtrans
+SPEAR_ONLY_ATTACK_THROUGH|SpearOnlyAttackThrough
+SPRITE_GRID_LEVEL|SpriteGridLevel
+SPRITE_GRID_POS|SpriteGridPos
+STACK_REPLACE_TILE_OFFSET|StackReplaceTileOffset
+STAIRS_BN|stairsBN
+STAIRS_BW|stairsBW
+STAIRS_MN|stairsMN
+STAIRS_MW|stairsMW
+STAIRS_TN|stairsTN
+STAIRS_TW|stairsTW
+STOP_CAR|StopCar
+STREETLIGHT|streetlight
+SURFACE|Surface
+S_OFFSET|Soffset
+TABLE_N|tableN
+TAINTED_WATER|taintedWater
+TALL_HOPPABLE_N|TallHoppableN
+TALL_HOPPABLE_W|TallHoppableW
+THUMP_SOUND|ThumpSound
+TIE_SHEET_ROPE|TieSheetRope
+TILE_OVERLAY|TileOverlay
+TRANS|trans
+TRANSLUCENT|Translucent
+TRANSPARENT_FLOOR|transparentFloor
+TRANSPARENT_N|transparentN
+TRANSPARENT_W|transparentW
+TREAT_AS_WALL_ORDER|TreatAsWallOrder
+TREE|tree
+TV|TV
+UNBREAKABLE_WINDOW_N|UnbreakableWindowN
+UNBREAKABLE_WINDOW_NW|UnbreakableWindowNW
+UNBREAKABLE_WINDOW_W|UnbreakableWindowW
+UNFLAMMABLE|unflammable
+UNLIT|unlit
+UNUSROOF_WALL_STARTD|RoofWallStart
+USE_OBJECT_DEPTH_TEXTURE|UseObjectDepthTexture
+VEGITATION|vegitation
+WALL|wall
+WALL_N|WallN
+WALL_NW|WallNW
+WALL_NW_TRANS|WallNWTrans
+WALL_N_TRANS|WallNTrans
+WALL_OBJECT_ALLOW_DOORFRAME|WallObjectAllowDoorframe
+WALL_OVERLAY|WallOverlay
+WALL_SE|WallSE
+WALL_TYPE|WallType
+WALL_W|WallW
+WALL_W_TRANS|WallWTrans
+WATER|water
+WATER_AMOUNT|waterAmount
+WATER_MAX_AMOUNT|waterMaxAmount
+WATER_PIPED|waterPiped
+WEST_ROOF_B|WestRoofB
+WEST_ROOF_M|WestRoofM
+WEST_ROOF_T|WestRoofT
+WHEELIE_BIN|WheelieBin
+WINDOW_FN|windowFN
+WINDOW_FW|windowFW
+WINDOW_LOCKED|WindowLocked
+WINDOW_N|WindowN
+WINDOW_W|WindowW
+WIND_TYPE|WindType
+W_OFFSET|Woffset
+"#),
+    ("KeybindId", "KEYBIND_ID", "keybind_id", true, r#"
+FORWARD|Forward
+BACKWARD|Backward
+LEFT|Left
+RIGHT|Right
+RUN|Run
+INTERACT|Interact
+SPRINT|Sprint
+ROTATE_BUILDING|Rotate building
+TOGGLE_MODE|Toggle mode
+TOGGLE_SEARCH_MODE|Toggle Search Mode
+CANCEL_ACTION|CancelAction
+WALK_TO|WalkTo
+RELEASE_ROPE|ReleaseRope
+SIT_ON_GROUND|SitOnGround
+ATTACK_CLICK|Attack/Click
+CROUCH|Crouch
+AIM|Aim
+MELEE|Melee
+RACK_FIREARM|Rack Firearm
+RELOAD_WEAPON|ReloadWeapon
+SHARPEN_WEAPON|SharpenWeapon
+MANUAL_FLOOR_ATTACK|ManualFloorAtk
+START_VEHICLE_ENGINE|StartVehicleEngine
+BRAKE|Brake
+CRUISE_CONTROL|CruiseControl
+TOGGLE_VEHICLE_HEADLIGHTS|ToggleVehicleHeadlights
+VEHICLE_HEATER|VehicleHeater
+VEHICLE_MECHANICS|VehicleMechanics
+VEHICLE_HORN|VehicleHorn
+VEHICLE_RADIAL_MENU|VehicleRadialMenu
+VEHICLE_SWITCH_SEAT|VehicleSwitchSeat
+TOGGLE_UI|Toggle UI
+CRAFTING_UI|Crafting UI
+BUILDING_UI|Building UI
+MAIN_MENU|Main Menu
+TOGGLE_INVENTORY|Toggle Inventory
+TOGGLE_SKILL_PANEL|Toggle Skill Panel
+TOGGLE_HEALTH_PANEL|Toggle Health Panel
+TOGGLE_INFO_PANEL|Toggle Info Panel
+TOGGLE_CLOTHING_PROTECTION_PANEL|Toggle Clothing Protection Panel
+TOGGLE_MOVABLE_PANEL_MODE|Toggle Moveable Panel Mode
+MAP|Map
+ANIMAL_RADIAL_MENU|AnimalRadialMenu
+TAKE_SCREENSHOT|Take screenshot
+TOGGLE_SURVIVAL_GUIDE|Toggle Survival Guide
+DISPLAY_FPS|Display FPS
+PAUSE|Pause
+NORMAL_SPEED|Normal Speed
+FAST_FORWARD_X1|Fast Forward x1
+FAST_FORWARD_X2|Fast Forward x2
+FAST_FORWARD_X3|Fast Forward x3
+PAN_CAMERA|PanCamera
+ZOOM_IN|Zoom in
+ZOOM_OUT|Zoom out
+HOTBAR_1|Hotbar 1
+HOTBAR_2|Hotbar 2
+HOTBAR_3|Hotbar 3
+HOTBAR_4|Hotbar 4
+HOTBAR_5|Hotbar 5
+HOTBAR_6|Hotbar 6
+HOTBAR_7|Hotbar 7
+HOTBAR_8|Hotbar 8
+LIGHT_SOURCE|Equip/Turn On/Off Light Source
+DROP_BOTH_HELD_ITEMS|DropBothHeldItems
+DROP_PRIMARY_HELD_ITEM|DropPrimaryHeldItem
+DROP_SECONDARY_HELD_ITEM|DropSecondaryHeldItem
+DROP_WORN_BAG|DropWornBag
+DROP_BOTH_HELD_ITEMS_AND_WORN_BAG|DropBothHeldItemsAndWornBag
+GRAB_CORPSE|GrabCorpse
+TOGGLE_SAFETY|Toggle Safety
+TOGGLE_CHAT|Toggle chat
+ALT_TOGGLE_CHAT|Alt toggle chat
+SWITCH_CHAT_STREAM|Switch chat stream
+ENABLE_VOICE_TRANSMIT|Enable voice transmit
+SHOUT|Shout
+EMOTE|Emote
+TOGGLE_MUSIC|Toggle Music
+TOGGLE_LUA_DEBUGGER|Toggle Lua Debugger
+TOGGLE_LUA_CONSOLE|ToggleLuaConsole
+TOGGLE_GOD_MODE|ToggleGodModeInvisible
+TOGGLE_MODELS_ENABLED|ToggleModelsEnabled
+TOGGLE_ANIMATION_TEXT|ToggleAnimationText
+TOGGLE_OLD_RENDERER|ToggleOldRenderer
+"#),
+    ("Book", "BOOK", "book", false, r#"
+A_BRIEF_HISTORY_OF_SWIMMING|ABriefHistoryofSwimming|SOFTCOVER,SPORTS
+A_BUSINESS_MANIFESTO|ABusinessManifesto|HARDCOVER,BUSINESS
+A_CLOSE_READING_OF_THE_CONSTITUTION|ACloseReadingoftheConstitution|BOTH,LEGAL,POLITICS
+A_CRASH_COURSE_IN_MODERN_ART|ACrashCourseinModernArt|SOFTCOVER,ART
+A_DAME_A_DOZEN|ADameaDozen|SOFTCOVER,CRIME_FICTION
+A_FAREWELL_TO_ARMS|AFarewelltoArms|BOTH,CLASSIC_FICTION,CLASSIC
+A_FINAL_DANCE_IN_LOUISVILLE|AFinalDanceinLouisville|SOFTCOVER,ROMANCE
+A_GRIEF_FILLED_HEART|AGriefFilledHeart|BOTH,SAD_NON_FICTION
+A_HISTORY_OF_HERESY|AHistoryofHeresy|SOFTCOVER,RELIGION
+A_LIFE_WELL_PLAYED|ALifeWellPlayed|SOFTCOVER,SPORTS
+A_MILITARY_FOR_THE_MODERN_AGE|AMilitaryFortheModernAge|BOTH,BIOGRAPHY,MILITARY
+A_QUICK_LOOK_AT_TIME|AQuickLookatTime|BOTH,SCIENCE
+A_REAL_HISTORY_OF_AMERICAN_WITCHES|ARealHistoryofAmericanWitches|BOTH,OCCULT
+A_SHORT_PUTT|AShortPutt|SOFTCOVER,SPORTS,GOLF
+A_SPORTING_LIFE|ASportingLife|SOFTCOVER,SPORTS
+A_STUDY_IN_SCARLET|AStudyinScarlet|HARDCOVER,CLASSIC_FICTION,CLASSIC,CRIME_FICTION
+A_TEENAGERS_GUIDE_TO_BEING_A_SECRET_AGENT|ATeenagersGuidetoBeingaSecretAgent|SOFTCOVER,TEENS
+A_TRAINCAR_CALLED_LOVE|ATraincarCalledLove|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+A_TREATISE_OF_HUMAN_NATURE|ATreatiseofHumanNature|HARDCOVER,PHILOSOPHY,CLASSIC
+A_TRIP_THROUGH_THE_FOREST|ATripThroughtheForest|SOFTCOVER,NATURE
+A_VINDICATION_OF_THE_RIGHTS_OF_WOMAN|AVindicationoftheRightsofWoman|HARDCOVER,POLITICS,CLASSIC,CLASSIC_NONFICTION
+A_YEAR_IN_MARSEILLES|AYearinMarseilles|HARDCOVER,TRAVEL
+A_YEAR_ON_THE_LOUISVILLE_BEAT|AYearontheLouisvilleBeat|SOFTCOVER,TRUE_CRIME
+ACCESSORY|Accessory|SOFTCOVER,CRIME_FICTION
+ADAPTING_FOR_SUCCESS|AdaptingForSuccess|HARDCOVER,BUSINESS
+ADDICTION_AND_SUBSTANCE_ABUSE|AddictionandSubstanceAbuse|BOTH,MEDICAL
+ADMINISTRATION_FOR_MANAGERS|AdministrationforManagers|HARDCOVER,BUSINESS
+ADVANCED_BRIDGE_TACTICS|AdvancedBridgeTactics|SOFTCOVER,SPORTS
+ADVENTURES_OF_HUCKLEBERRY_FINN|AdventuresofHuckleberryFinn|BOTH,CLASSIC_FICTION,CLASSIC,CHILDS
+AFFAIRS|Affairs|SOFTCOVER,ROMANCE
+AFRICAN_INVERTEBRATES|AfricanInvertebrates|HARDCOVER,NATURE
+AFTER_LONDON|AfterLondon|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+AFTER_THE_END|AfterTheEnd|SOFTCOVER,SCIFI
+AGENT_UNDER_FIRE|AgentUnderFire|BOTH,THRILLER
+AIM_WEST_BOYS|AimWestBoys|SOFTCOVER,WESTERN
+AIRCRAFT_CARRIERS|AircraftCarriers|SOFTCOVER,MILITARY
+ALCHEMY_THEORY_AND_PRACTICE|AlchemyTheoryandPractice|SOFTCOVER,OCCULT
+ALICES_ADVENTURES_IN_WONDERLAND|AlicesAdventuresinWonderland|SOFTCOVER,CLASSIC_FICTION,CLASSIC,CHILDS
+ALIEN_ASTRONAUTS_MANKINDS_TRUE_ORIGINS|AlienAstronautsMankindsTrueOrigins|SOFTCOVER,CONSPIRACY,NEW_AGE
+ALL_ABOUT_NUMBERS|AllAboutNumbers|HARDCOVER,SCHOOL_TEXTBOOK,CHILDS
+ALL_ABOUT_SATS|AllAboutSATs|SOFTCOVER,TEENS
+ALL_QUIET_ON_THE_WESTERN_FRONT|AllQuietontheWesternFront|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+ALVA_RICHARDS_THE_INTERVIEWER_INTERVIEWED|AlvaRichardsTheInterviewerInterviewed|BOTH,BIOGRAPHY
+AMERICA_2000_OUR_NATION_IN_THE_21ST_CENTURY|America2000OurNationinthe21stCentury|SOFTCOVER,POLITICS
+AMERICA_IN_STATISTICS|AmericainStatistics|SOFTCOVER,SCIENCE
+AMERICA_THE_COWARD|AmericatheCoward|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+AMERICA_UNDER_SIEGE|AmericaUnderSiege|SOFTCOVER,HASS,POLITICS
+AMERICAN_MAGICK|AmericanMagick|BOTH,OCCULT
+AMERICAN_SPORTS_COMPENDIUM_1991|AmericanSportsCompendium1991|HARDCOVER,SPORTS
+AMERICAN_SPORTS_COMPENDIUM_1992|AmericanSportsCompendium1992|HARDCOVER,SPORTS
+AMERICAS_CUTEST_DOGS|AmericasCutestDogs|BOTH,PHOTO_SPECIAL
+AMERICAS_NATIONAL_PARKS|AmericasNationalParks|BOTH,PHOTO_SPECIAL
+AMERICAS_NATURAL_HISTORY|AmericasNaturalHistory|SOFTCOVER,SCIENCE,NATURE
+AN_ECONOMIC_OVERVIEW|AnEconomicOverview|HARDCOVER,BUSINESS
+AN_ESSAY_CONCERNING_HUMAN_UNDERSTANDING|AnEssayConcerningHumanUnderstanding|HARDCOVER,PHILOSOPHY,CLASSIC,CLASSIC_NONFICTION
+AN_UNEXPECTED_LETTER|AnUnexpectedLetter|SOFTCOVER,HORROR
+ANALYSING_SUSPECT_PROFILES|AnalysingSuspectProfiles|HARDCOVER,POLICING
+ANALYSIS_POLICIES_A_GUIDE|AnalysisPoliciesAGuide|HARDCOVER,BUSINESS
+ANARCHISM_AND_OTHER_ESSAYS|AnarchismandOtherEssays|HARDCOVER,HISTORY,CLASSIC,CLASSIC_NONFICTION
+AND_A_YES_FROM_ME|AndAYesFromMe|HARDCOVER,CINEMA
+ANIMAL_GRAVEYARD|AnimalGraveyard|SOFTCOVER,HORROR
+ANNA_KARENINA|AnnaKarenina|BOTH,CLASSIC_FICTION,ROMANCE,CLASSIC
+ANNE_OF_GREEN_GABLES|AnneofGreenGables|BOTH,CLASSIC_FICTION,CLASSIC,CHILDS
+APES_WITH_TOOLS_HUMANITYS_STORY|ApesWithToolsHumanitysStory|SOFTCOVER,SCIENCE
+APOCALYPSE_COW|ApocalypseCow|SOFTCOVER,CONSPIRACY
+ARCHITECTURE_FOR_ANYONE|ArchitectureforAnyone|SOFTCOVER,ART
+ARE_YOU_MARRIED_TO_A_CHEATER|AreYouMarriedtoaCheater|SOFTCOVER,RELATIONSHIP
+ARMED_CULTS_AND_MILITIAS_THE_THREAT_OF_THE_90S|ArmedCultsandMilitiasTheThreatofthe90s|SOFTCOVER,POLICING,MILITARY
+AROUND_THE_WORLD_IN_EIGHTY_DAYS|AroundtheWorldinEightyDays|HARDCOVER,CLASSIC_FICTION,CLASSIC
+ART_OF_ROBBERY_THE_LOUISVILLE_GALLERY_HEIST|ArtofRobberyTheLouisvilleGalleryHeist|SOFTCOVER,TRUE_CRIME
+ART_OF_THE_NINETEENTH_CENTURY|ArtoftheNineteenthCentury|HARDCOVER,ART
+ARTEMISIA_GENTILESCHI_FORGOTTEN_MASTER|ArtemisiaGentileschiForgottenMaster|SOFTCOVER,ART
+ASPEN_MOUNTAIN|AspenMountain|BOTH,GENERAL_FICTION
+AT_THE_MOUNTAINS_OF_MADNESS|AttheMountainsofMadness|SOFTCOVER,CLASSIC_FICTION,HORROR,CLASSIC
+ATOMS_AND_MOLECULES|AtomsandMolecules|SOFTCOVER,SCIENCE
+ATTACK_OF_THE_TEN_INCH_BEES|AttackoftheTenInchBees|SOFTCOVER,SCIFI
+AWESOME_ADVENTURES_FROM_AROUND_THE_WORLD|AwesomeAdventuresFromAroundtheWorld|SOFTCOVER,CHILDS
+AWESOME_THINGS_TO_SEE_AND_DO_IN_KNOX|AwesomeThingstoSeeandDoinKnox|SOFTCOVER,CHILDS
+BAG_THE_BABE_OF_YOUR_DREAMS|BagTheBabeOfYourDreams|SOFTCOVER,SEXY,RELATIONSHIP
+BAPHOMETS_GRIMOIRE|BaphometsGrimoire|BOTH,OCCULT
+BATTLES_IN_THE_JUNGLE|BattlesintheJungle|HARDCOVER,HISTORY,MILITARY,MILITARY_HISTORY
+BE_PROUD_OF_YOU|BeProudofYou|SOFTCOVER,TEENS
+BEAT_THE_PROS_WITH_ONLY_THREE_CLUBS|BeattheProsWithOnlyThreeClubs|SOFTCOVER,SPORTS,GOLF
+BECOME_A_MILLIONAIRE_WITH_ONLY_250000_DOLLARS|BecomeaMillionaireWithOnly250000Dollars|SOFTCOVER,BUSINESS
+BECOME_WILLOWY_WITH_THE_CATKINS_DIET|BecomeWillowywiththeCatkinsDiet|SOFTCOVER,DIET
+BEER_AND_COOKIES_THE_DIET_THAT_WILL_SHOCK_YOU|BeerandCookiesTheDietThatWillSHOCKYou|SOFTCOVER,DIET
+BEHIND_THE_DESK|BehindtheDesk|BOTH,GENERAL_FICTION
+BEHIND_THE_HEADLINES|BehindtheHeadlines|BOTH,BIOGRAPHY
+BEING_THE_WIFE|BeingtheWife|SOFTCOVER,GENERAL_FICTION
+BEJEWELED_WITH_KISSES|BejeweledwithKisses|BOTH,ROMANCE
+BELLY_FAT_YOUR_WORST_ENEMY|BellyFatYourWorstEnemy|SOFTCOVER,DIET
+BELOVED_HYMNS|BelovedHymns|SOFTCOVER,MUSIC,RELIGION
+BEN_HUR_A_TALE_OF_THE_CHRIST|BenHurATaleoftheChrist|BOTH,CLASSIC_FICTION,CLASSIC,RELIGION
+BEST_BANDS_OF_THE_80S|BestBandsofthe80s|SOFTCOVER,MUSIC
+BEYOND_GOOD_AND_EVIL|BeyondGoodandEvil|HARDCOVER,PHILOSOPHY,CLASSIC
+BEYOND_MAGIC|BeyondMagic|SOFTCOVER,ROMANCE
+BEYOND_THE_WALL_STORIES_FROM_EAST_BERLIN|BeyondtheWallStoriesfromEastBerlin|BOTH,HISTORY
+BIBLE_STUDY_GUIDE|BibleStudyGuide|SOFTCOVER,RELIGION
+BIBLICAL_FATHERS_FROM_ADAM_TO_JOSEPH|BiblicalFathersFromAdamtoJoseph|SOFTCOVER,RELIGION
+BIBLICAL_MOTHERS_FROM_EVE_TO_MARY|BiblicalMothersFromEvetoMary|SOFTCOVER,RELIGION
+BICYCLE_MY_CYCLE|BicycleMyCycle|BOTH,SPORTS
+BIG_GOVERNMENT_MELTDOWN|BigGovernmentMeltdown|BOTH,POLITICS
+BIG_MOVIE_GUIDE_92|BigMovieGuide92|HARDCOVER,CINEMA
+BIG_MOVIE_GUIDE_93|BigMovieGuide93|HARDCOVER,CINEMA
+BILLS_AND_LAWS|BillsandLaws|HARDCOVER,LEGAL,POLITICS
+BLACK_BEAUTY|BlackBeauty|BOTH,CLASSIC_FICTION,CLASSIC,CHILDS
+BLACK_MAGIC_AND_HOW_TO_FIGHT_IT|BlackMagicAndHowtoFightIt|SOFTCOVER,OCCULT
+BLACK_WIDOW_THE_KAITLIN_RYAN_MURDERS|BlackWidowTheKaitlinRyanMurders|SOFTCOVER,TRUE_CRIME
+BLACKJACK_101|Blackjack101|SOFTCOVER,SPORTS
+BLESSINGS_FROM_THE_BIBLE|BlessingsFromtheBible|SOFTCOVER,RELIGION
+BLOOD_OR_GLORY|BloodorGlory|BOTH,MILITARY
+BLOODY_NOSES_BROKEN_VOWS_THE_HECTOR_LOPEZ_STORY|BloodyNosesBrokenVowsTheHectorLopezStory|BOTH,SPORTS
+BLOODY_REDCOATS_THE_REVOLUTIONARY_WAR|BloodyRedcoatsTheRevolutionaryWar|HARDCOVER,HISTORY,MILITARY,MILITARY_HISTORY
+BLOWN_AWAY_BY_BRILLIANCE_THE_Z_HURRICANES|BlownAwaybyBrillianceTheZHurricanes|BOTH,BASEBALL,SPORTS
+BOOK_BONFIRE|BookBonfire|SOFTCOVER,SCIFI
+BOOKS_STANDING_UP_TO_BULLIES|StandingUptoBullies|SOFTCOVER,CHILDS
+BOTH_SIDES_OF_THE_LAW|BothSidesoftheLaw|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+BOWLED_UNDER_MY_SIDE_OF_THE_STORY|BowledUnderMySideoftheStory|SOFTCOVER,SPORTS
+BRASS_INSTRUMENTS_FOR_BEGINNERS|BrassInstrumentsforBeginners|HARDCOVER,MUSIC
+BRAVO_ROMEO_ECHO_NOVEMBER|BravoRomeoEchoNovember|SOFTCOVER,ADVENTURE_NON_FICTION,MILITARY
+BREAKING_NEWS|BreakingNews|BOTH,BIOGRAPHY
+BRITISH_PREMIER_LEAGUE_SOCCER_91|BritishPremierLeagueSoccer91|HARDCOVER,SPORTS
+BRITISH_PREMIER_LEAGUE_SOCCER_92|BritishPremierLeagueSoccer92|HARDCOVER,SPORTS
+BROKEN_JENKINS|BrokenJenkins|BOTH,THRILLER
+BUILD_YOUR_OWN_ROBOT|BuildYourOwnRobot|SOFTCOVER,SCIENCE,TEENS,CHILDS
+BULK_UP_WITH_PROTEIN|BulkUpWithProtein|SOFTCOVER,DIET
+BURNT_CAKE|BurntCake|SOFTCOVER,GENERAL_FICTION
+BUSINESS_TECHNOLOGY|BusinessTechnology|HARDCOVER,BUSINESS
+CALLED_TO_THE_BAR|CalledtotheBar|SOFTCOVER,THRILLER
+CANCER_CARE|CancerCare|SOFTCOVER,MEDICAL
+CANDIDE|Candide|HARDCOVER,CLASSIC_FICTION,CLASSIC
+CANNIBAL_PLANE_CRASH_A_HORRIFIC_TRUE_STORY|CannibalPlaneCrashAHorrificTrueStory|SOFTCOVER,ADVENTURE_NON_FICTION
+CAPITAL|Capital|HARDCOVER,POLITICS,CLASSIC
+CAPITAL_PUNISHMENT_FACTS_AND_STORIES|CapitalPunishmentFactsandStories|SOFTCOVER,LEGAL,POLITICS
+CARING_ILLNESS_AND_LOSS|CaringIllnessandLoss|SOFTCOVER,MEDICAL
+CARMEN|Carmen|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+CARRIBBEAN_CRUISING|CarribbeanCruising|SOFTCOVER,TRAVEL
+CATASTROPHE_HOW_TO_STOP_THE_POPULATION_EXPLOSION|CatastropheHowtoStopthePopulationExplosion|SOFTCOVER,CONSPIRACY
+CELEBRITY_STYLE|CelebrityStyle|BOTH,PHOTO_SPECIAL
+CHAIR_TO_THE_FACE_LOVE_TO_THE_SOUL|ChairtotheFaceLovetotheSoul|SOFTCOVER,SPORTS
+CHAOASIS_FINDING_PEACE_IN_TIMES_OF_TROUBLE|ChaoasisFindingPeaceinTimesofTrouble|SOFTCOVER,SELF_HELP
+CHASING_COCHISE|ChasingCochise|SOFTCOVER,WESTERN
+CHEKHOVS_SHORT_STORIES|ChekhovsShortStories|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+CHEVALIER_CROUPIER|ChevalierCroupier|BOTH,GENERAL_FICTION
+CHICKEN_ON_A_SUMMERS_DAY|ChickenonaSummersDay|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+CHILE_A_NARROW_HEAVEN|ChileANarrowHeaven|SOFTCOVER,TRAVEL
+CHINA_REVISITED|ChinaRevisited|HARDCOVER,TRAVEL
+CHOKED_WITH_PLASTIC_THE_STATE_OF_OUR_OCEANS|ChokedwithPlasticTheStateofOurOceans|SOFTCOVER,SCIENCE
+CINEMA_A_HISTORY|CinemaAHistory|BOTH,PHOTO_SPECIAL
+CIVIL_ACTIONS|CivilActions|SOFTCOVER,LEGAL
+CIVIL_RIGHTS_AND_DISCRIMINATION|CivilRightsandDiscrimination|HARDCOVER,POLICING,LEGAL
+CLAIRVOYANCE_AND_TELEKINESIS|ClairvoyanceandTelekinesis|SOFTCOVER,OCCULT,NEW_AGE
+CLASSIC_MOVIES|ClassicMovies|HARDCOVER,CINEMA
+CLAWMARKS|Clawmarks|BOTH,HORROR
+CODING_CHEAT_GUIDE_93|CodingCheatGuide93|SOFTCOVER,COMPUTER
+CODING_IN_FRENCH|CodinginFrench|BOTH,COMPUTER
+COLD_CASES_OF_THE_KNOX_REGION|ColdCasesoftheKnoxRegion|SOFTCOVER,TRUE_CRIME
+COLLAPSE_OF_THE_SOVIET_UNION|CollapseoftheSovietUnion|BOTH,HISTORY,MILITARY,MILITARY_HISTORY
+COLOR_SYMBOLISM|ColorSymbolism|SOFTCOVER,ART
+COMMON_SENSE|CommonSense|HARDCOVER,HISTORY,CLASSIC,CLASSIC_NONFICTION
+COMPLETE_BOOK_OF_THE_1988_OLYMPICS|CompleteBookofthe1988Olympics|HARDCOVER,SPORTS
+COMPLETE_BOOK_OF_THE_1992_OLYMPICS|CompleteBookofthe1992Olympics|HARDCOVER,SPORTS
+COMPLEX_PROJECT_MANAGEMENT|ComplexProjectManagement|HARDCOVER,BUSINESS
+COMPUTER_GAMES_LOST_OUR_CHILDREN|ComputerGamesLostOurChildren|SOFTCOVER,QUACKERY
+COMPUTER_SECURITY_MANUAL_THE_BASICS|ComputerSecurityManualTheBasics|SOFTCOVER,COMPUTER
+COMPUTERS_A_BUYERS_GUIDE|ComputersABuyersGuide|SOFTCOVER,COMPUTER
+CONFESSIONS_OF_TANK_COMMANDER|ConfessionsofTankCommander|BOTH,MILITARY
+CONGRESS_HOW_IT_WORKS|CongressHowItWorks|SOFTCOVER,POLITICS
+CONMEN_SCAM_ARTISTS_AND_GRIFFTERS_A_SHORT_HISTORY|ConmenScamArtistsandGriftersAShortHistory|BOTH,TRUE_CRIME
+CONSERVATIVES_THE_REAL_LIBERALS|ConservativesTheRealLiberals|SOFTCOVER,HASS,POLITICS
+CONSTITUTION_OF_KENTUCKY|ConstitutionofKentucky|BOTH,HISTORY,CLASSIC,CLASSIC_NONFICTION
+CONTACTING_THE_OTHERWORLD|ContactingtheOtherworld|BOTH,OCCULT
+COOL_CHEMISTRY|CoolChemistry|HARDCOVER,SCHOOL_TEXTBOOK,CHILDS
+COOL_KICKS_AND_FLIPS_THAT_WOW_THE_BABES|CoolKicksandFlipsthatWowtheBabes|SOFTCOVER,TEENS
+COPULATION|Copulation|SOFTCOVER,SEXY
+COPYRIGHT_LAWS|CopyrightLaws|HARDCOVER,LEGAL
+CORRUPTION_DETECTION_AND_LEGALITIES|CorruptionDetectionandLegalities|HARDCOVER,LEGAL
+CORRUPTION_ON_PENNSYLVANIA_AVENUE|CorruptiononPennsylvaniaAvenue|BOTH,POLITICS
+COUNTING_THE_CLOUDS|CountingtheClouds|BOTH,GENERAL_FICTION
+CRAZY_BUT_NOT_STUPID|CrazybutNotStupid|SOFTCOVER,BASEBALL,SPORTS
+CRAZY_SWEDES_BASEBALL_COMPANION|CrazySwedesBaseballCompanion|BOTH,BASEBALL,SPORTS
+CREATURES_OF_THE_AMAZON|CreaturesoftheAmazon|HARDCOVER,NATURE
+CRIKEY_CRICKET_BOWLING_DOWN_UNDER|CrikeyCricketBowlingDownUnder|SOFTCOVER,SPORTS
+CRIME_AND_PUNISHMENT|CrimeandPunishment|BOTH,CLASSIC_FICTION,CLASSIC
+CRIME_IN_CINCINNATI|CrimeinCincinnati|SOFTCOVER,TRUE_CRIME
+CRIMES_OF_THE_RICH|CrimesoftheRich|SOFTCOVER,POLITICS
+CRIMINAL_BEHAVIOR|CriminalBehavior|BOTH,POLICING
+CRIMINAL_PROCEDURES|CriminalProcedures|SOFTCOVER
+CRITIQUE_OF_PURE_REASON|CritiqueofPureReason|HARDCOVER,PHILOSOPHY,CLASSIC,CLASSIC_NONFICTION
+CRONTON|Cronton|SOFTCOVER,SCIFI
+CROWLEYS_SECRETS|CrowleysSecrets|SOFTCOVER,OCCULT
+CRUSHED_HOPE_THE_STORY_OF_MY_CHILDHOOD|CrushedHopeTheStoryofMyChildhood|SOFTCOVER,SAD_NON_FICTION
+CRY_YOURSELF_THIN|CryYourselfThin|SOFTCOVER,DIET
+CULTS_AND_SECTS|CultsandSects|SOFTCOVER,OCCULT,POLICING,RELIGION
+CURE|Cure|BOTH,GENERAL_FICTION
+CUSTERS_COMEUPPANCE|CustersComeuppance|SOFTCOVER,WESTERN
+CUSTODIAL_SENTENCING|CustodialSentencing|HARDCOVER,POLICING,LEGAL
+CUSTOMER_CENTRIC_CARE|CustomerCentricCare|HARDCOVER,BUSINESS
+CUTE_CRITTERS|CuteCritters|BOTH,PHOTO_SPECIAL
+D_DAY_IN_THEIR_WORDS|DDayInTheirWords|BOTH,HISTORY,MILITARY,MILITARY_HISTORY
+DADS_SMILE|DadsSmile|BOTH,GENERAL_FICTION
+DANGEROUS_PROTOCOL|DangerousProtocol|BOTH,THRILLER
+DARK_AGENT|DarkAgent|BOTH,THRILLER
+DASTARDLYS_TRAIN_ROBBERY|DastardlysTrainRobbery|SOFTCOVER,WESTERN
+DAUGHTERS_IN_LAW|DaughtersinLaw|BOTH,GENERAL_FICTION
+DEATH_AND_TEARS_THE_TRUE_STORY_OF_AMERICA|DeathandTearsTheTrueStoryofAmerica|SOFTCOVER,POLITICS
+DEATH_ON_THE_FOOD_COURT_THE_CROSSROADS_MALL_KILLINGS|DeathontheFoodCourtTheCrossroadsMallKillings|SOFTCOVER,TRUE_CRIME
+DEEP_TIME_DEEP_SPACE|DeepTimeDeepSpace|SOFTCOVER,SCIENCE
+DEFEAT_YOUR_ENEMIES_WHILE_MAKING_HUGE_PROFITS|DefeatYourEnemiesWhileMakingHugeProfits|SOFTCOVER,BUSINESS
+DELICIOUS_COCKTAILS|DeliciousCocktails|BOTH,PHOTO_SPECIAL
+DEMOCRACY_IN_AMERICA|DemocracyinAmerica|BOTH,HISTORY,CLASSIC,CLASSIC_NONFICTION
+DETECTIVE_WICKLOW_INVESTIGATES|DetectiveWicklowInvestigates|SOFTCOVER,CRIME_FICTION
+DETECTIVE_WICKLOW_ON_TRIAL|DetectiveWicklowOnTrial|SOFTCOVER,CRIME_FICTION
+DETECTIVE_WICKLOW_RETURNS|DetectiveWicklowReturns|SOFTCOVER,CRIME_FICTION
+DEVELOP_YOUR_OWN_PHOTOGRAPHS|DevelopYourOwnPhotographs|SOFTCOVER,ART
+DIET_AND_LIFESTYLES|DietandLifestyles|HARDCOVER,DIET,SCHOOL_TEXTBOOK,MEDICAL
+DIET_SECRETS_OF_THE_CELEBS|DietSecretsoftheCelebs|SOFTCOVER,DIET
+DISCOURSE_ON_INEQUALITY|DiscourseonInequality|HARDCOVER,POLITICS,CLASSIC,CLASSIC_NONFICTION
+DISEASES_OF_THE_ORGANS|DiseasesoftheOrgans|SOFTCOVER,MEDICAL
+DIVANI_KEBIR|DivaniKebir|BOTH,CLASSIC,CLASSIC_NONFICTION
+DIVORCE_HOW_TO_DO_IT_RIGHT|DivorceHowToDoItRight|SOFTCOVER,RELATIONSHIP
+DNA_TESTING_A_REVOLUTION|DNATestingARevolution|SOFTCOVER,POLICING
+DNA_THE_FUTURE_OF_INVESTIGATION|DNATheFutureofInvestigation|SOFTCOVER,POLICING
+DO_ALIENS_CONTROL_US|DoAliensControlUs|SOFTCOVER,CONSPIRACY,NEW_AGE
+DO_ROBOTS_PAY_FOR_THEIR_ELECTRICITY|DoRobotsPayForTheirElectricity|SOFTCOVER,SCIFI
+DODGE_CITY_TALES|DodgeCityTales|SOFTCOVER,WESTERN
+DOG_GOBLIN_CHRONICLES|DogGoblinChronicles|BOTH,HORROR
+DOG_GOBLIN_ORIGINS|DogGoblinOrigins|BOTH,HORROR
+DOG_GOBLIN_VENGEANCE|DogGoblinVengeance|BOTH,HORROR
+DOGGIE_TREATS_A_WEIGHT_LOSS_MIRACLE|DoggieTreatsAWeightLossMiracle|SOFTCOVER,DIET
+DONT_CRASH_DONT_BURN|DontCrashDontBurn|SOFTCOVER,SPORTS
+DONT_TRUST_YOUR_DOCTOR|DontTrustYourDoctor|SOFTCOVER,CONSPIRACY,QUACKERY
+DOOR_TO_DOOR|DoortoDoor|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+DOUBLE_BOGEY_LESSONS_FROM_AN_ABOVE_PAR_LIFE|DoubleBogeyLessonsfromAnAboveParLife|SOFTCOVER,SPORTS,GOLF
+DRACULA|Dracula|SOFTCOVER,CLASSIC_FICTION,HORROR,CLASSIC
+DRAGONS_OF_DAGGERTHORN|DragonsofDaggerthorn|SOFTCOVER,FANTASY
+DRAWING_CUTE_CRITTERS|DrawingCuteCritters|BOTH,ART
+DRAWING_NUDES|DrawingNudes|SOFTCOVER,ART,SEXY
+DREAMARROW|Dreamarrow|SOFTCOVER,FANTASY
+DRESSING_TASTEFULLY|DressingTastefully|SOFTCOVER,FASHION
+DUBLINERS|Dubliners|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+DYING_FOR_FREEDOM|DyingForFreedom|BOTH,SCHOOL_TEXTBOOK,HISTORY
+DYING_STRIKE|DyingStrike|SOFTCOVER,THRILLER
+EARLY_BIRTHDAY|EarlyBirthday|BOTH,GENERAL_FICTION
+EARTHQUAKES_VOLCANOES_AND_OTHER_DISASTERS|EarthquakesVolcanoesandOtherDisasters|SOFTCOVER,ADVENTURE_NON_FICTION
+EAST_AND_WEST_THE_GREAT_SCHISM|EastandWestTheGreatSchism|HARDCOVER,HISTORY,RELIGION
+EASTERN_THOUGHT|EasternThought|SOFTCOVER,PHILOSOPHY,HISTORY,NEW_AGE,RELIGION
+EASTERN_THOUGHTS_LONGER_LIVES|EasternThoughtsLongerLives|SOFTCOVER,SELF_HELP
+ECHOING_SCREAMS|EchoingScreams|SOFTCOVER,HORROR
+EINSTEIN|Einstein|BOTH,BIOGRAPHY,SCIENCE,HISTORY
+ELECTION_92|Election92|HARDCOVER,POLITICS
+EMBRACING_THE_FLAG|EmbracingtheFlag|SOFTCOVER,HASS,POLITICS
+EMMA|Emma|BOTH,CLASSIC_FICTION,ROMANCE,CLASSIC
+EMPTY_QUIVER_THE_REAL_THREAT_OF_NUCLEAR_HIJACK|EmptyQuiverTheRealThreatofNuclearHijack|SOFTCOVER,MILITARY
+ENCYCLOPEDIA_HIBERNIA_AB|EncyclopediaHiberniaAB|HARDCOVER,GENERAL_REFERENCE
+ENCYCLOPEDIA_HIBERNIA_C|EncyclopediaHiberniaC|HARDCOVER,GENERAL_REFERENCE
+ENCYCLOPEDIA_HIBERNIA_DF|EncyclopediaHiberniaDF|HARDCOVER,GENERAL_REFERENCE
+ENCYCLOPEDIA_HIBERNIA_GJ|EncyclopediaHiberniaGJ|HARDCOVER,GENERAL_REFERENCE
+ENCYCLOPEDIA_HIBERNIA_KL|EncyclopediaHiberniaKL|HARDCOVER,GENERAL_REFERENCE
+ENCYCLOPEDIA_HIBERNIA_MN|EncyclopediaHiberniaMN|HARDCOVER,GENERAL_REFERENCE
+ENCYCLOPEDIA_HIBERNIA_OP|EncyclopediaHiberniaOP|HARDCOVER,GENERAL_REFERENCE
+ENCYCLOPEDIA_HIBERNIA_QS|EncyclopediaHiberniaQS|HARDCOVER,GENERAL_REFERENCE
+ENCYCLOPEDIA_HIBERNIA_TZ|EncyclopediaHiberniaTZ|HARDCOVER,GENERAL_REFERENCE
+END_OF_LIFE_CARE|EndofLifeCare|BOTH,MEDICAL
+EROTIC_TECHNIQUES_OF_THE_EAST|EroticTechniquesoftheEast|SOFTCOVER,SEXY
+ETHICS_AM_I_A_GOOD_PERSON|EthicsAmIAGoodPerson|SOFTCOVER,PHILOSOPHY,SELF_HELP
+ETHNICITY_AND_CONFLICT|EthnicityAndConflict|SOFTCOVER,MILITARY_HISTORY
+EUROPEAN_RACING_CARS|EuropeanRacingCars|SOFTCOVER,SPORTS
+EVERY_COUNTRY_ON_EARTH|EveryCountryonEarth|HARDCOVER,SCHOOL_TEXTBOOK,CHILDS
+EVERYTHING_OR_NOTHING|EverythingorNothing|BOTH,THRILLER
+EXOTIC_DANCING_THE_FULL_TRUTH|ExoticDancingTheFullTruth|SOFTCOVER,SEXY
+EYE_OF_THE_STORM|EyeoftheStorm|SOFTCOVER,THRILLER
+EYEWITNESSES_DO_S_AND_DONTS|EyewitnessesDosandDonts|HARDCOVER,POLICING
+FAILURE_A_TRUE_HISTORY_OF_CONSERVATIVES|FailureATrueHistoryofConservatives|SOFTCOVER,POLITICS
+FAILURES_OF_GOVERNMENT|FailuresofGovernment|BOTH,POLITICS
+FALLING_DOWN_EVEREST|FallingDownEverest|BOTH,ADVENTURE_NON_FICTION
+FALLING_SON|FallingSon|BOTH,GENERAL_FICTION
+FAMILY_PLANNING|FamilyPlanning|SOFTCOVER,MEDICAL
+FAMINE_1985|Famine1985|SOFTCOVER,CONSPIRACY
+FAR_FROM_THE_MADDING_CROWD|FarFromtheMaddingCrowd|BOTH,CLASSIC_FICTION,CLASSIC
+FARM_PRICE_GUIDE_92|FarmPriceGuide92|HARDCOVER,FARMING
+FARM_PRICE_GUIDE_93|FarmPriceGuide93|HARDCOVER,FARMING
+FASHION_ICONS_OF_THE_60S|FashionIconsofthe60s|HARDCOVER,FASHION
+FASHION_ICONS_OF_THE_70S|FashionIconsofthe70s|HARDCOVER,FASHION
+FASHION_ICONS_OF_THE_80S|FashionIconsofthe80s|HARDCOVER,FASHION
+FASHION_THAT_NEVER_GOES_OUT_OF_STYLE|FashionThatNeverGoesOutofStyle|SOFTCOVER,FASHION
+FASHIONSOFTHE_WORLD|FashionsoftheWorld|BOTH,PHOTO_SPECIAL
+FATHETIC_THE_THINKING_THAT_KEEPS_YOU_OVERWEIGHT|FatheticTheThinkingThatKeepsYouOverweight|SOFTCOVER,DIET
+FEAR_AND_TREMBLING|FearandTrembling|BOTH,PHILOSOPHY,CLASSIC
+FEMALE_LEADERS_THROUGHOUT_HISTORY|FemaleLeadersThroughoutHistory|SOFTCOVER,POLITICS,HISTORY
+FIDELIO|Fidelio|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+FIFTY_DAYS_WITHOUT_WATER|FiftyDaysWithoutWater|BOTH,ADVENTURE_NON_FICTION
+FIFTY_SIGNS_SHES_CHEATING|FiftySignsShesCheating|SOFTCOVER,RELATIONSHIP
+FINAL_BITE|FinalBite|SOFTCOVER,ROMANCE,HORROR
+FINAL_DAYS_OF_THE_THIRD_REICH|FinalDaysoftheThirdReich|BOTH,HISTORY,MILITARY,MILITARY_HISTORY
+FIND_FRANK|FindFrank|BOTH,CHILDS_PICTURE_SPECIAL
+FIND_FRANK_AT_THE_BEACH|FindFrankAttheBeach|BOTH,CHILDS_PICTURE_SPECIAL
+FIND_FRANK_IN_BRITAIN|FindFrankInBritain|BOTH,CHILDS_PICTURE_SPECIAL
+FIND_FRANK_IN_THE_WILD_WEST|FindFrankIntheWildWest|BOTH,CHILDS_PICTURE_SPECIAL
+FIND_ROSES_IN_THE_THORNS|FindRosesintheThorns|SOFTCOVER,SAD_NON_FICTION
+FINDING_BRILLIANCE_LESSONS_FROM_GREAT_COMPANIES|FindingBrillianceLessonsFromGreatCompanies|HARDCOVER,BUSINESS
+FINDING_THE_PERFECT_COLLEGE|FindingthePerfectCollege|SOFTCOVER,TEENS
+FINGERPRINT|Fingerprint|BOTH,CRIME_FICTION
+FIRST_PAST_THE_POST|FirstPastthePost|SOFTCOVER,SPORTS
+FIVE_MORE_WAYS_TO_CATCH_HIM_AND_KEEP_HIM|FiveMoreWaystoCatchHimAndKeepHim|SOFTCOVER,RELATIONSHIP
+FIVE_TO_TEN|FivetoTen|SOFTCOVER,CRIME_FICTION
+FIVE_WAYS_TO_CATCH_HIS_EYE_FOR_GOOD|FiveWaystoCatchHisEyeForGood|SOFTCOVER,RELATIONSHIP
+FIVEPLAY|Fiveplay|SOFTCOVER,SEXY
+FLATEARTH_QUEST_FOR_THE_CROWN|FlatearthQuestfortheCrown|BOTH,FANTASY
+FLATEARTH_THE_PRINCES_REBELLION|FlatearthThePrincesRebellion|BOTH,FANTASY
+FLATEARTH_THE_REDLANDS|FlatearthTheRedlands|BOTH,FANTASY
+FOOTBALL_FOOTBALL_FOOTBALL|FootballFootballFootball|SOFTCOVER,SPORTS
+FOOTBALL_TACTICS|FootballTactics|SOFTCOVER,SPORTS
+FOR_OLD_TIMES_SAKE|ForOldTimesSake|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+FOR_THE_LAST_TIME|FortheLastTime|BOTH,GENERAL_FICTION
+FORBIDDEN_INTENTION|ForbiddenIntention|BOTH,GENERAL_FICTION
+FORBIDDEN_SECRETS_OF_LOVEMAKING|ForbiddenSecretsofLovemaking|SOFTCOVER,SEXY
+FORENSICS|Forensics|SOFTCOVER,POLICING
+FORGOTTEN_PIONEERS|ForgottenPioneers|BOTH,SCHOOL_TEXTBOOK,HISTORY
+FORGOTTEN_WORLD|ForgottenWorld|SOFTCOVER,SCIFI
+FORTY_HEIGHT_GOLFING_TIPS_THEY_DONT_WANT_YOU_TO_KNOW|48GolfingTipsTheyDontWantYoutoKnow|SOFTCOVER,SPORTS,GOLF
+FORTY_THREE_STOCKS_THAT_WILL_EXPLODE_IN_VALUE|43StocksThatWillEXPLODEInValue|SOFTCOVER,BUSINESS
+FOUNDATIONS_OF_A_SOUND_ECONOMY|FoundationsofaSoundEconomy|SOFTCOVER,POLITICS
+FOUNDING_FATHERS_THE_VOICES_OF_REASON|FoundingFathersTheVoicesofReason|SOFTCOVER,HASS,POLITICS
+FRANK_FRINKEL_AND_THE_CARAMEL_MACHINE|FrankFrinkelandtheCaramelMachine|SOFTCOVER,CHILDS
+FRANKENSTEIN|Frankenstein|HARDCOVER,CLASSIC_FICTION,HORROR,CLASSIC
+FRIDAY_ENDS_AT_MIDNIGHT|FridayEndsatMidnight|SOFTCOVER,SCIFI
+FROM_INSIDE_THE_PORTALS|FromInsidethePortals|BOTH,FANTASY
+FROM_ME_TO_SHINING_ME|FromMetoShiningMe|SOFTCOVER,HASS,POLITICS
+FROSTFIEND|Frostfiend|SOFTCOVER,FANTASY
+FULL_COURT_PRESS|FullCourtPress|SOFTCOVER,SPORTS
+FUNDING_AND_INVESTMENT_PRINCIPLES|FundingandInvestmentPrinciples|HARDCOVER,BUSINESS
+FUNNIEST_RACEHORSE_NAMES|FunniestRacehorseNames|SOFTCOVER,SPORTS
+FUTUREMAN_HOW_WE_MIGHT_EVOLVE|FuturemanHowWeMightEvolve|SOFTCOVER,SCIENCE
+GALLIC_WARS|GallicWars|SOFTCOVER,CLASSIC_FICTION,HISTORY,CLASSIC,MILITARY
+GALWAYS_GALLOWS|GalwaysGallows|SOFTCOVER,SAD_NON_FICTION
+GATHERING_EVIDENCE|GatheringEvidence|SOFTCOVER,POLICING
+GENERAL_ACCOUNTANCY|GeneralAccountancy|HARDCOVER,BUSINESS
+GENUINES_BOOK_OF_GLOBAL_RECORDS_88|GenuinesBookofGlobalRecords88|HARDCOVER,GENERAL_REFERENCE,CHILDS
+GENUINES_BOOK_OF_GLOBAL_RECORDS_89|GenuinesBookofGlobalRecords89|HARDCOVER,GENERAL_REFERENCE,CHILDS
+GENUINES_BOOK_OF_GLOBAL_RECORDS_90|GenuinesBookofGlobalRecords90|HARDCOVER,GENERAL_REFERENCE,CHILDS
+GENUINES_BOOK_OF_GLOBAL_RECORDS_91|GenuinesBookofGlobalRecords91|HARDCOVER,GENERAL_REFERENCE,CHILDS
+GENUINES_BOOK_OF_GLOBAL_RECORDS_92|GenuinesBookofGlobalRecords92|HARDCOVER,GENERAL_REFERENCE,CHILDS
+GEORGIA_O_KEEFFE_AMERICAN_MODERNIST|GeorgiaOKeeffeAmericanModernist|BOTH,ART
+GERMANY_BY_TRAIN|GermanyByTrain|SOFTCOVER,TRAVEL
+GET_RICH_BY_PAINTING|GetRichbyPainting|SOFTCOVER,ART
+GHOSTS|Ghosts|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+GIFTS_OF_THE_MAGI|GiftsoftheMagi|SOFTCOVER,RELIGION
+GIVING_AS_GOOD_AS_YOU_GET|GivingasGoodasYouGet|SOFTCOVER,SEXY
+GOD_SMILED_AT_ME|GodSmiledatMe|BOTH,SELF_HELP,RELIGION
+GOLD_RUSH_AT_DAWNSTRUCK_MOUNTAIN|GoldRushatDawnstruckMountain|SOFTCOVER,WESTERN
+GOLF_FOR_ANYONE|GolfForAnyone|SOFTCOVER,SPORTS,GOLF
+GOOD_INTERVIEW_TECHNIQUES|GoodInterviewTechniques|HARDCOVER,POLICING
+GORESBRIDGE|Goresbridge|BOTH,FANTASY
+GOSPEL_TRUTHS_HOW_THE_BIBLE_CAN_CURE_US|GospelTruthsHowTheBibleCanCureUs|SOFTCOVER,QUACKERY
+GRASS_AND_WATER_RADICAL_DIETING|GrassandWaterRadicalDieting|SOFTCOVER,DIET
+GREAT_ART_OF_THE_CLASSICAL_WORLD|GreatArtoftheClassicalWorld|HARDCOVER,ART
+GREAT_ART_OF_THE_MIDDLE_EAST|GreatArtoftheMiddleEast|HARDCOVER,ART
+GREAT_ART_OF_THE_RENAISSANCE|GreatArtoftheRenaissance|HARDCOVER,ART
+GREAT_EXPECTATIONS|GreatExpectations|BOTH,CLASSIC_FICTION,CLASSIC
+GREAT_INDUSTRIES_AND_THE_MEN_WHO_MADE_THEM|GreatIndustriesandtheMenWhoMadeThem|HARDCOVER,SCHOOL_TEXTBOOK,BUSINESS
+GREAT_LANDMARKS_OF_THE_WORLD|GreatLandmarksoftheWorld|BOTH,PHOTO_SPECIAL
+GREATEST_SPEECHES_OF_ALL_TIME|GreatestSpeechesofAllTime|SOFTCOVER,POLITICS,HISTORY
+GREEN_TEA_CURED_MY_SOUL|GreenTeaCuredMySoul|BOTH,QUACKERY
+GUITAR_FOR_BEGINNERS|GuitarforBeginners|HARDCOVER,MUSIC
+HAIR_EXTENSIONS_AND_YOU|HairExtensionsandYou|SOFTCOVER,FASHION
+HAIRYFOOT|Hairyfoot|SOFTCOVER,FANTASY,CHILDS
+HAMLET|Hamlet|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+HARD_LANDING|HardLanding|BOTH,SCIFI
+HAUNTED_BY_DOFKAR|HauntedbyDofkar|SOFTCOVER,FANTASY
+HAUNTED_KNOX_LOCAL_GHOST_STORIES|HauntedKnoxLocalGhostStories|SOFTCOVER,OCCULT
+HEADING_FOR_THE_HEAT_FROM_ROSEWOOD_PRISON_TO_STARDOM|HeadingfortheHeatFromRosewoodPrisontoStardom|BOTH,BIOGRAPHY,MUSIC
+HEALING_HANDS_MY_STORY|HealingHandsMyStory|BOTH,NEW_AGE,QUACKERY
+HEALING_THROUGH_JESUS|HealingThroughJesus|SOFTCOVER,QUACKERY
+HEALTHCARE_HAULS_HOW_THE_SICK_CAN_FILL_YOUR_POCKETS|HealthcareHaulsHowtheSickCanFillYourPockets|SOFTCOVER,BUSINESS
+HEART_CONDITIONS|HeartConditions|SOFTCOVER,MEDICAL
+HEART_OF_DARKNESS|HeartofDarkness|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+HEIDI|Heidi|BOTH,CLASSIC_FICTION,CLASSIC,CHILDS
+HEIGHTEN_YOUR_PLEASURE|HeightenYourPleasure|SOFTCOVER,SEXY
+HELICOPTERS_AND_ARTILLERY|HelicoptersandArtillery|BOTH,MILITARY
+HELMET_HAIR|HelmetHair|SOFTCOVER,SPORTS
+HIDDEN_RESEARCH_THE_FINNEGAN_INSIDER|HiddenResearchTheFinneganInsider|SOFTCOVER,CONSPIRACY
+HIGH_FLOP|HighFlop|SOFTCOVER,SPORTS
+HIGH_RISE_HOMICIDE|HighRiseHomicide|BOTH,CRIME_FICTION
+HIM|Him|SOFTCOVER,HORROR
+HIS_STEELY_STARE|HisSteelyStare|SOFTCOVER,ROMANCE,HORROR
+HISTORY_OF_MOTOR_RACING|HistoryofMotorRacing|HARDCOVER,SCHOOL_TEXTBOOK,HISTORY,SPORTS
+HISTORYS_MOST_BAFFLING_MYSTERIES|HistorysMostBafflingMysteries|BOTH,HISTORY,TRUE_CRIME
+HISTORYS_WORSE_EPIDEMICS|HistorysWorseEpidemics|SOFTCOVER,ADVENTURE_NON_FICTION
+HITCHHIKING_THROUGH_CANADA|HitchhikingThroughCanada|SOFTCOVER
+HOLDING|Holding|SOFTCOVER,ROMANCE
+HOLDING_CELLS|HoldingCells|SOFTCOVER,POLICING
+HOLDING_HANDS_AND_KISSING_A_SIMPLE_GUIDE|HoldingHandsandKissingASimpleGuide|SOFTCOVER,TEENS
+HOLLYWOOD_HAIRSTYLE_MANUAL|HollywoodHairstyleManual|BOTH,FASHION
+HOLLYWOOD_MAKEUP|HollywoodMakeup|BOTH,FASHION
+HOLY_WATER_GODS_MEDICINE|HolyWaterGodsMedicine|SOFTCOVER,QUACKERY
+HOME_DECORATION|HomeDecoration|BOTH,PHOTO_SPECIAL
+HOOPING_FOR_LIFE|HoopingforLife|SOFTCOVER,SPORTS
+HORSE_RACING_JOURNAL|HorseRacingJournal|SOFTCOVER,SPORTS
+HORSES_TO_WATCH_IN_93|HorsestoWatchin93|SOFTCOVER,SPORTS
+HOSTILE_TAKEOVER|HostileTakeover|BOTH,GENERAL_FICTION
+HOT_AND_COLD_A_YOUNG_PERSONS_GUIDE_TO_LOVE|HotandColdAYoungPersonsGuidetoLove|SOFTCOVER,TEENS
+HOTTIE_Z_THE_INSIDE_STORY|HottieZTheInsideStory|SOFTCOVER,SEXY
+HOW_AN_ANGEL_FIXED_MY_SMILE|HowanAngelFixedMySmile|SOFTCOVER,QUACKERY
+HOW_COMPUTER_GAMES_SHAPE_TOMORROWS_SOLDIERS|HowComputerGamesShapeTomorrowsSoldiers|SOFTCOVER,MILITARY
+HOW_GOD_CREATED_LIFE|HowGodCreatedLife|SOFTCOVER,RELIGION
+HOW_I_BAGGED_THE_PERFECT_HUSBAND|HowIBaggedThePerfectHusband|SOFTCOVER,RELATIONSHIP
+HOW_PHYSICS_CONTROLS_OUR_LIVES|HowPhysicsControlsOurLives|SOFTCOVER,SCIENCE
+HOW_ROCK_N_ROLL_TOOK_OVER_THE_WORLD|HowRocknRollTookOvertheWorld|BOTH,MUSIC
+HOW_THE_BOJANGLES_WERE_MADE|HowTheBojanglesWereMade|BOTH,BIOGRAPHY,MUSIC
+HOW_THE_FEMALE_BRAIN_WORKS|HowtheFemaleBrainWorks|SOFTCOVER,RELATIONSHIP
+HOW_THE_RAILROADS_SHAPED_AMERICA|HowTheRailroadsShapedAmerica|BOTH,SCHOOL_TEXTBOOK,HISTORY
+HOW_TO_BE_GOOD_AND_NICE|HowToBeGoodandNice|SOFTCOVER,SELF_HELP
+HOW_TO_BE_SINGLE|HowtoBeSingle|SOFTCOVER,SEXY,RELATIONSHIP
+HOW_TO_BREAK_EMPLOYEES_SECRETS_OF_A_MANAGER|HowToBreakEmployeesSecretsofaManager|HARDCOVER,BUSINESS
+HOW_TO_CRUSH_YOUR_ENEMIES|HowToCrushYourEnemies|SOFTCOVER,BUSINESS,SELF_HELP
+HOW_TO_FIX_AMERICA|HowtoFixAmerica|SOFTCOVER,POLITICS
+HOW_TO_SPOT_A_CHEATER|HowtoSpotaCheater|SOFTCOVER,SPORTS,GOLF
+HOW_TO_STOP_A_WIFE_FROM_LEAVING|HowToStopaWifefromLeaving|SOFTCOVER,RELATIONSHIP
+HOW_TO_SURVIVE_A_TIGER_ATTACK|HowtoSurviveaTigerAttack|BOTH,ADVENTURE_NON_FICTION
+HOW_WE_DO_IT|HowWeDoIt|BOTH,GENERAL_FICTION
+HOWLING_WOMAN_HOW_SCREAMING_CURED_ME|HowlingWomanHowScreamingCuredMe|BOTH,SELF_HELP,NEW_AGE,QUACKERY
+HUDDLED_MASSES|HuddledMasses|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+HUMANS_A_HISTORY_OF_SELFISHNESS|HumansAHistoryOfSelfishness|BOTH,SCIENCE
+HUNT_FOR_THE_LAKESIDE_STRANGLER|HuntfortheLakesideStrangler|SOFTCOVER,TRUE_CRIME
+HURRY_UP_GOD_AT|HurryUpGodat|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+HYPNOTISM_FOR_ANYONE|HypnotismForAnyone|SOFTCOVER,NEW_AGE,QUACKERY
+I_CHING|IChing|HARDCOVER,CLASSIC,CLASSIC_NONFICTION
+I_REMEMBER|IRemember|BOTH,GENERAL_FICTION
+I_THINK_I_KNOW_DO_YOU|IThinkIKnowDoYou|BOTH,OCCULT
+ILL_NEVER_FORGET_YOU_MOM|IllNeverForgetYouMom|SOFTCOVER,SAD_NON_FICTION
+ILLEGAL_UNBOWED|IllegalUnbowed|BOTH,SAD_NON_FICTION
+IM_NOT_A_SHECRET_AGENT|ImNotaShecretAgent|BOTH,BIOGRAPHY,CINEMA
+IMPOSSIBLE_CHOICE|ImpossibleChoice|BOTH,GENERAL_FICTION
+IN_THE_ACT|IntheAct|BOTH,CRIME_FICTION
+INCREDIBLE_VACATION_SPOTS|IncredibleVacationSpots|BOTH,PHOTO_SPECIAL
+INDISCRETION|Indiscretion|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+INNOVATIONS_IN_TECHNOLOGY|InnovationsinTechnology|HARDCOVER,BUSINESS
+INSIDE_THE_BONDI_BOYS_OUTSIDE_THE_LAW|InsidetheBondiBoysOutsidetheLaw|SOFTCOVER,BIOGRAPHY,TRUE_CRIME
+INSIDER_TRADING_A_SHOCKING_TALE_OF_CORRUPTION|InsiderTradingAShockingTaleofCorruption|SOFTCOVER,BUSINESS
+INSURANCE_AND_LIABILITY|InsuranceandLiability|BOTH,MEDICAL,LEGAL,BUSINESS
+INVASION_OF_THE_BLUEHEADS|InvasionoftheBlueheads|SOFTCOVER,SCIFI
+IS_THAT_MY_CUE|IsThatMyCue|SOFTCOVER,SPORTS
+ISOLATION|Isolation|SOFTCOVER,HORROR
+ISTANBUL_TO_CAIRO|IstanbultoCairo|HARDCOVER,TRAVEL
+ITALIA_90_COMPANION|Italia90Companion|HARDCOVER,SPORTS
+JACK_THE_RIPPER_A_NEW_THEORY|JacktheRipperANewTheory|SOFTCOVER,TRUE_CRIME
+JACKIE_O_IN_HER_WORDS|JackieOInHerWords|BOTH,BIOGRAPHY
+JANE_EYRE|JaneEyre|BOTH,CLASSIC_FICTION,CLASSIC
+JAPAN_A_NEW_HISTORY|JapanANewHistory|BOTH,HISTORY
+JEFFREY_THE_FORGOTTEN_ACORN|JeffreyTheForgottenAcorn|SOFTCOVER,CHILDS
+JESSE_JAMES_AND_HIS_GANG|JesseJamesandHisGang|SOFTCOVER,WESTERN
+JFK_FROM_HARVARD_TO_DALLAS|JFKFromHarvardtoDallas|HARDCOVER,BIOGRAPHY,HISTORY
+JOURNEY_THROUGH_THE_EARTHS_CRUST|JourneyThroughtheEarthsCrust|SOFTCOVER,SCHOOL_TEXTBOOK,SCIENCE
+JUNGLES_AND_TUNDRA|JunglesandTundra|SOFTCOVER
+JUST_A_GAME|JustaGame|SOFTCOVER,SCIFI
+JUST_BREATHE_A_MEDITATION_GUIDE|JustBreatheAMeditationGuide|SOFTCOVER,SELF_HELP,NEW_AGE
+JUST_ONE_LAST_THING|JustOneLastThing|BOTH,CRIME_FICTION
+JUST_STOP_EATING|JustStopEating|SOFTCOVER,DIET
+JX359|JX359|SOFTCOVER,SCIFI
+KAHLO|Kahlo|BOTH
+KENTUCKY_BY_BICYCLE|KentuckybyBicycle|BOTH,SPORTS
+KENTUCKY_FOOTBALL_ANNUAL_1992|KentuckyFootballAnnual1992|HARDCOVER,SPORTS
+KENTUCKY_IN_THE_OLD_DAYS|KentuckyintheOldDays|BOTH,PHOTO_SPECIAL
+KENTUCKY_SPORTS_BIBLE|KentuckySportsBible|BOTH,PHOTO_SPECIAL
+KENTUCKY_STATE_BASEBALL_1990|KentuckyStateBaseball1990|HARDCOVER,BASEBALL,SPORTS
+KENTUCKY_STATE_BASEBALL_1991|KentuckyStateBaseball1991|HARDCOVER,BASEBALL,SPORTS
+KENTUCKY_STATE_BASEBALL_1992|KentuckyStateBaseball1992|HARDCOVER,BASEBALL,SPORTS
+KENTUCKY_STATE_SENATORS|KentuckyStateSenators|SOFTCOVER,POLITICS
+KIDS_WHO_HELPED_THE_WORLD|KidsWhoHelpedTheWorld|SOFTCOVER,CHILDS
+KING_LEAR|KingLear|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+KIRRUS_COMPONENT_HELPER|KirrusComponentHelper|SOFTCOVER,COMPUTER
+KISS_HUG_DIE|KissHugDie|SOFTCOVER,HORROR
+KNOCKED_OUT_AND_FORGOTTEN|KnockedOutandForgotten|SOFTCOVER,SPORTS
+KNOW_YOUR_RIGHTS|KnowYourRights|BOTH,LEGAL,POLITICS
+KNOX_HEIGHTS_COUNTRY_CLUB_A_HISTORY|KnoxHeightsCountryClubAHistory|SOFTCOVER,SPORTS,GOLF
+KNOX_HEIGHTS_COUNTRY_CLUB_YEARBOOK_1991|KnoxHeightsCountryClubYearbook1991|HARDCOVER,SPORTS,GOLF
+KNOX_HEIGHTS_COUNTRY_CLUB_YEARBOOK_1992|KnoxHeightsCountryClubYearbook1992|HARDCOVER,SPORTS,GOLF
+KNOXS_BIKER_GANGS_UNDERCOVER|KnoxsBikerGangsUndercover|SOFTCOVER,TRUE_CRIME
+KNOXS_HIDDEN_DRUG_LABS|KnoxsHiddenDrugLabs|SOFTCOVER,TRUE_CRIME
+KUBLA_KHAN_AND_OTHER_WORKS|KublaKhanandOtherWorks|BOTH,CLASSIC_FICTION,CLASSIC
+LA_BOHEME|Laboheme|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+LAKOTA_ROMANCE_A_TRAGIC_LOVE_STORY|LakotaRomanceATragicLoveStory|SOFTCOVER,WESTERN
+LASERS_AND_LIGHT|LasersandLight|HARDCOVER,SCIENCE
+LAVA_AND_MAGMA_DONT_TOUCH_THEM|LavaandMagmaDontTouchThem|SOFTCOVER,SCIENCE
+LBJ_TEXAN_TITAN|LBJTexanTitan|HARDCOVER,BIOGRAPHY,HISTORY
+LEANNA|Leanna|SOFTCOVER,HORROR
+LEARNING_BASEBALL|LearningBaseball|BOTH,SCHOOL_TEXTBOOK,BASEBALL,CHILDS
+LEATHER_AND_CHAINS|LeatherandChains|SOFTCOVER,SEXY
+LEAVES_OF_GRASS|LeavesofGrass|BOTH,CLASSIC_FICTION,CLASSIC
+LEGAL_WRITING_GUIDE|LegalWritingGuide|HARDCOVER,LEGAL
+LEGALITIES_OF_TAXATION|LegalitiesofTaxation|BOTH,LEGAL,BUSINESS
+LEGENDS_OF_FORMULA_X|LegendsofFormulaX|HARDCOVER,SPORTS
+LESTER_THOMPSONS_GUIDE_TO_LIFE|LesterThompsonsGuidetoLife|SOFTCOVER,TEENS,CHILDS
+LETS_GET_ONE_THING_STRAIGHT|LetsGetOneThingStraight|SOFTCOVER,HASS
+LEVIATHAN|Leviathan|HARDCOVER,POLITICS,CLASSIC,CLASSIC_NONFICTION
+LIBERAL_TOTALITARIANISM|LiberalTotalitarianism|SOFTCOVER,HASS,POLITICS
+LIES_OF_THE_RIGHT|LiesoftheRight|SOFTCOVER,POLITICS
+LIFE_AMONG_THE_STARS|LifeAmongtheStars|BOTH,BIOGRAPHY
+LIFE_AND_DEATH_IN_THE_POSTBELLUM_SOUTH|LifeandDeathinthePostbellumSouth|BOTH,HISTORY
+LIFE_BEFORE_MAN|LifeBeforeMan|SOFTCOVER,SCHOOL_TEXTBOOK,SCIENCE,HISTORY,NATURE
+LIFE_GOALS|LifeGoals|SOFTCOVER,SPORTS
+LIFE_IN_THE_ARCTIC_CIRCLE|LifeintheArcticCircle|SOFTCOVER,NATURE
+LIFE_IN_THE_LAKES|LifeintheLakes|SOFTCOVER,NATURE
+LIFE_IN_THE_MIDDLE|LifeintheMiddle|BOTH,GENERAL_FICTION
+LIFE_IN_THE_SCREECHING_CONDORS|LifeintheScreechingCondors|BOTH,MILITARY
+LIFE_ON_THE_COURT|LifeontheCourt|SOFTCOVER,SPORTS
+LIFE_ON_THE_GREEN_TABLE|LifeOntheGreenTable|SOFTCOVER,SPORTS
+LIFE_UNDER_BRIGHTON_PIER|LifeUnderBrightonPier|SOFTCOVER,GENERAL_FICTION
+LIFE_UNDER_THE_SEA|LifeUndertheSea|BOTH,PHOTO_SPECIAL
+LINCOLN_THE_KENTUCKY_PRESIDENT|LincolnTheKentuckyPresident|SOFTCOVER,POLITICS,HISTORY
+LINE_GO_UP_HOW_INSIDER_TRADING_DESTROYED_THE_MARKET|LineGoUpHowInsiderTradingDestroyedtheMarket|SOFTCOVER,BUSINESS
+LIPSTICK_DONE_RIGHT|LipstickDoneRight|BOTH,FASHION
+LITTLE_WOMEN|LittleWomen|BOTH,CLASSIC_FICTION,CLASSIC,CHILDS
+LIVES_OF_THE_APOSTLES|LivesoftheApostles|SOFTCOVER,HISTORY,RELIGION
+LIVES_OF_THE_FOUNDING_FATHERS|LivesoftheFoundingFathers|BOTH,BIOGRAPHY,HISTORY
+LIVING_WITH_FEAR_MY_STORY|LivingWithFearMyStory|SOFTCOVER,SAD_NON_FICTION
+LOCKED_FROM_THE_INSIDE|LockedFromtheInside|BOTH,CRIME_FICTION
+LOGISTICS_WHERE_HOW_AND_WHY|LogisticsWhereHowandWhy|HARDCOVER,BUSINESS
+LONG_TERM_ILLNESS_MANAGEMENT|LongTermIllnessManagement|BOTH,MEDICAL
+LOOKING_BACKWARD_2000_1887|LookingBackward20001887|HARDCOVER,CLASSIC_FICTION,CLASSIC
+LOOKING_FOR_THE_LIGHT|LookingfortheLight|SOFTCOVER,SAD_NON_FICTION
+LOS_ANGELESS_INSANE_WORLD_OF_MUSIC|LosAngelessInsaneWorldofMusic|BOTH,MUSIC
+LOSE_THE_POUNDS|LosethePounds|SOFTCOVER,DIET
+LOST_AT_SEA_HOW_I_LIVED|LostatSeaHowILived|BOTH,ADVENTURE_NON_FICTION
+LOUISVILLE_IN_THE_NINETEENTH_CENTURY|LouisvilleintheNineteenthCentury|BOTH,SCHOOL_TEXTBOOK,HISTORY
+LOUISVILLE_LIGHTS_ALIENS_OR_MASS_HYSTERIA|LouisvilleLightsAliensorMassHysteria|BOTH,OCCULT,CONSPIRACY
+LOUISVILLE_SINGLES_DIRECTORY_JULY_93|LouisvilleSinglesDirectoryJuly93|SOFTCOVER,SEXY,RELATIONSHIP
+LOUISVILLE_SINGLES_DIRECTORY_JUNE_93|LouisvilleSinglesDirectoryJune93|SOFTCOVER,SEXY,RELATIONSHIP
+LOUISVILLE_SINGLES_DIRECTORY_MAY_93|LouisvilleSinglesDirectoryMay93|SOFTCOVER,SEXY,RELATIONSHIP
+LOVE_ALL|LoveAll|SOFTCOVER,SPORTS
+LOVE_AT_LAST|LoveatLast|BOTH,ROMANCE
+LOVE_RHOMBUS|LoveRhombus|SOFTCOVER,ROMANCE
+LOVELY_DOGS|LovelyDogs|HARDCOVER,NATURE
+MACBETH|Macbeth|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+MADE_MAN_REAL_LIFE_IN_THE_MAFIA|MadeManRealLifeintheMafia|SOFTCOVER,TRUE_CRIME
+MAGICAL_WOODLAND_A_SHOCKING_INVESTIGATION|MagicalWoodlandAShockingInvestigation|SOFTCOVER,TRUE_CRIME
+MAGICAL_WOODLAND_BORIS_THE_BADGER|MagicalWoodlandBoristheBadger|HARDCOVER,CHILDS_PICTURE_SPECIAL
+MAGICAL_WOODLAND_FLUFFYFOOT_THE_RABBIT|MagicalWoodlandFluffyfoottheRabbit|HARDCOVER,CHILDS_PICTURE_SPECIAL
+MAGICAL_WOODLAND_FREDDY_THE_FOX|MagicalWoodlandFreddytheFox|HARDCOVER,CHILDS_PICTURE_SPECIAL
+MAGICAL_WOODLAND_FURBERT_THE_SQUIRREL|MagicalWoodlandFurberttheSquirrel|HARDCOVER,CHILDS_PICTURE_SPECIAL
+MAGICAL_WOODLAND_JACQUES_THE_BEAVER|MagicalWoodlandJacquestheBeaver|HARDCOVER,CHILDS_PICTURE_SPECIAL
+MAGICAL_WOODLAND_MOLEY_THE_MOLE|MagicalWoodlandMoleytheMole|HARDCOVER,CHILDS_PICTURE_SPECIAL
+MAGICAL_WOODLAND_PANCAKE_THE_HEDGEHOG|MagicalWoodlandPancaketheHedgehog|HARDCOVER,CHILDS_PICTURE_SPECIAL
+MAGICAL_WOODLAND_SPIFFO_THE_RACCOON|MagicalWoodlandSpiffotheRaccoon|HARDCOVER
+MAGICIAN_OF_OCCIA|MagicianofOccia|SOFTCOVER,FANTASY
+MAGICK_RITUALS_AND_DAEMONS|MagickRitualsandDaemons|HARDCOVER,OCCULT
+MAINTAINING_MORALE|MaintainingMorale|BOTH,MILITARY
+MAKE_UP_GUIDE_FOR_GIRLS|MakeUpGuideForGirls|SOFTCOVER,TEENS,FASHION
+MAKING_HEADLINES|MakingHeadlines|BOTH,GENERAL_FICTION
+MAKING_HONEY_LESSONS_FROM_BEES|MakingHoneyLessonsFromBees|SOFTCOVER,SELF_HELP
+MAMMALS_OF_EUROPE|MammalsofEurope|HARDCOVER,NATURE
+MANAGING_EXPECTATIONS_AND_BREAKING_BAD_NEWS|ManagingExpectationsandBreakingBadNews|HARDCOVER,MEDICAL
+MARISAS_DILEMMA|MarisasDilemma|BOTH,GENERAL_FICTION
+MARROW_OF_THE_GODS|MarrowoftheGods|BOTH,FANTASY
+MATH_AND_MADNESS|MathandMadness|BOTH,BIOGRAPHY,SCIENCE
+MATTS_MATH_GUIDE_FOR_TEENS|MattsMathGuideForTeens|SOFTCOVER,TEENS
+MEDIEVAL_MONASTERY_MURDER_A_TRUE_STORY|MedievalMonasteryMurderATrueStory|SOFTCOVER,TRUE_CRIME
+MEDITATIONS|Meditations|BOTH,PHILOSOPHY,CLASSIC
+MENS_HAIR_DONE_RIGHT|MensHairDoneRight|BOTH,FASHION
+MENTAL_HEALTH_MANAGEMENT|MentalHealthManagement|HARDCOVER,MEDICAL
+MICAHS_ALMANAC_1990|MicahsAlmanac1990|HARDCOVER,FARMING
+MICAHS_ALMANAC_1991|MicahsAlmanac1991|HARDCOVER,FARMING
+MICAHS_ALMANAC_1992|MicahsAlmanac1992|HARDCOVER,FARMING
+MIDDLE_CLASS_VILLAINS|MiddleClassVillains|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+MIDDLEMARCH|Middlemarch|HARDCOVER,CLASSIC_FICTION,CLASSIC
+MIND_FIRE_TRUE_STORIES_FROM_A_PYROKINETIC|MindFireTrueStoriesFromaPyrokinetic|SOFTCOVER,OCCULT
+MIND_FIRST_BODY_SECOND|MindFirstBodySecond|SOFTCOVER,SELF_HELP,NEW_AGE,QUACKERY
+MINE_COUNTY_MARTINS|MineCountyMartins|BOTH,GENERAL_FICTION
+MINUTES_FROM_ARMAGEDDON_THE_CUBAN_MISSILE_CRISIS|MinutesFromArmageddonTheCubanMissileCrisis|BOTH,HISTORY
+MISS_NEWSOMS_SCHOOL_FOR_BOLD_WITCHES|MissNewsomsSchoolForBoldWitches|SOFTCOVER,CHILDS
+MOBY_DICK|MobyDick|BOTH,CLASSIC_FICTION,CLASSIC
+MONICA|Monica|SOFTCOVER,CHILDS
+MONTANA|Montana|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+MOO_QUACK_WOOF|MooQuackWoof|HARDCOVER,CHILDS
+MOON_MADNESS_THE_JERRY_JONES_STORY|MoonMadnessTheJerryJonesStory|BOTH,BIOGRAPHY,MUSIC
+MOST_EVIL_PEOPLE_IN_HISTORY|MostEvilPeopleinHistory|SOFTCOVER,ADVENTURE_NON_FICTION
+MOTHER_OF_SOLDIERS|MotherofSoldiers|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+MOTHERS_BOY|MothersBoy|SOFTCOVER,HORROR
+MRS_DALLOWAY|MrsDalloway|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+MRS_MUSCLES|MrsMuscles|SOFTCOVER,SEXY
+MULHOLLAND_MURDER|MulhollandMurder|SOFTCOVER
+MULLETS_AND_CURTAINS_A_COOL_DUDES_HAIR_GUIDE|MulletsandCurtainsACoolDudesHairGuide|SOFTCOVER,TEENS
+MUSIC_REVOLUTION|MusicRevolution|BOTH,MUSIC
+MUSICAL_POETRY_SOME_TIPS_FOR_LYRICS|MusicalPoetrySomeTipsforLyrics|BOTH,MUSIC
+MY_FIRST_ATLAS|MyFirstAtlas|HARDCOVER,CHILDS
+MY_FIRST_BICYCLE|MyFirstBicycle|HARDCOVER,CHILDS
+MY_FIRST_PET|MyFirstPet|SOFTCOVER,CHILDS
+MY_MOTHERS_APRON|MyMothersApron|SOFTCOVER
+MY_ONLY_GOAL_IS_TO_SAVE_YOUR_SOUL|MyOnlyGoalistoSaveYourSoul|SOFTCOVER,QUIGLEY,CONSPIRACY
+MY_OUTBACK_ADVENTURES|MyOutbackAdventures|SOFTCOVER,TRAVEL
+MY_SPECIAL_BABY|MySpecialBaby|HARDCOVER,CHILDS
+MY_SWEET_BOY|MySweetBoy|BOTH,SAD_NON_FICTION
+MY_VISION_FOR_KENTUCKY|MyVisionforKentucky|SOFTCOVER,POLITICS
+MYSTERY_OF_THE_PINEFALL_MINERS|MysteryofthePinefallMiners|SOFTCOVER,WESTERN
+NAIL_POLISH_DONE_RIGHT|NailPolishDoneRight|SOFTCOVER,FASHION
+NANNY_BUNNYS_BEDTIME_TALES|NannyBunnysBedtimeTales|SOFTCOVER,CHILDS
+NANOMACHINES_DANGER_OF_THE_COMING_CENTURY|NanomachinesDangeroftheComingCentury|SOFTCOVER,CONSPIRACY
+NAPOLEONS_ENGLAND|NapoleonsEngland|SOFTCOVER,SCIFI
+NATIONAL_NEWS|NationalNews|BOTH,GENERAL_FICTION
+NEAR_DEATH_NEW_PERSPECTIVES|NearDeathNewPerspectives|BOTH,SELF_HELP,NEW_AGE,RELIGION
+NECROMANCY_THE_TRUE_ART_OF_RAISING_THE_DEAD|NecromancyTheTrueArtofRaisingtheDead|BOTH,OCCULT
+NESTING|Nesting|BOTH,GENERAL_FICTION
+NET_US_HOW_THE_INTERNET_WILL_REVOLUTIONISE_DEMOCRACY|NetUSHowtheInternetWillRevolutioniseDemocracy|SOFTCOVER,POLITICS
+NEUROLOGY|Neurology|HARDCOVER,MEDICAL
+NEW_ATLANTIS|NewAtlantis|HARDCOVER,CLASSIC_FICTION,CLASSIC
+NEW_VOYAGES_TO_NORTH_AMERICA|NewVoyagestoNorthAmerica|HARDCOVER,HISTORY,CLASSIC,CLASSIC_NONFICTION
+NICE_CATS|NiceCats|BOTH,PHOTO_SPECIAL
+NICK_DEATHKNELL_TEXAS_RANGER|NickDeathknellTexasRanger|SOFTCOVER,WESTERN
+NIGHTFIRE|Nightfire|BOTH,THRILLER
+NINE_NINE_NINE_DAILY_HABITS_OF_SUCCESSFUL_BUSINESSMEN|999DailyHabitsofSuccessfulBusinessmen|HARDCOVER,BUSINESS
+NINETEEN_AUGHT_EIGHT|NineteenAughtEight|SOFTCOVER,SCIFI
+NINETY_TWO_A_SEASON_FROM_HELL|92ASeasonFromHell|SOFTCOVER,SPORTS
+NIXON_AND_WATERGATE|NixonandWatergate|BOTH,BIOGRAPHY,HISTORY
+NO_HURDLE_TOO_HIGH|NoHurdleTooHigh|SOFTCOVER,SPORTS
+NOLANS_GUIDE_TO_PHOTOGRAPHY|NolansGuidetoPhotography|SOFTCOVER,ART
+NOON_SHOWDOWN|NoonShowdown|BOTH,WESTERN
+NORTH_V_SOUTH_THE_CIVIL_WAR|NorthvSouthTheCivilWar|HARDCOVER,SCHOOL_TEXTBOOK,HISTORY,MILITARY,MILITARY_HISTORY
+NOSY_NATE|NosyNate|BOTH,CHILDS_PICTURE_SPECIAL
+NOSY_NATE_AT_THE_HOSPITAL|NosyNateAttheHospital|BOTH,CHILDS_PICTURE_SPECIAL
+NOSY_NATE_VISITS_THE_ZOO|NosyNateVisitstheZoo|BOTH,CHILDS_PICTURE_SPECIAL
+NOTHING_TO_LOSE_BUT_OUR_CHAINS|NothingtoLoseButOurChains|SOFTCOVER,POLITICS
+NUCLEAR_WEAPONS_RELICS_OF_HISTORY|NuclearWeaponsRelicsofHistory|SOFTCOVER,MILITARY,MILITARY_HISTORY
+NUDITY_AN_ARTISTIC_GUIDE|NudityAnArtisticGuide|BOTH,PHOTO_SPECIAL
+NUMBER_ONE_FAN|NumberOneFan|SOFTCOVER,HORROR
+OEDIPUS_REX|OedipusRex|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+OFFICE_EFFICIENCY|OfficeEfficiency|HARDCOVER,BUSINESS
+OFFICER_MENTAL_HEALTH_GUIDE|OfficerMentalHealthGuide|HARDCOVER,POLICING
+OH_THE_THINGS_YOULL_DO|OhTheThingsYoullDo|SOFTCOVER,CHILDS
+OIL_OF_LIES_THE_GULF_OF_ALASKA_SPILL|OilofLiesTheGulfofAlaskaSpill|SOFTCOVER,TRUE_CRIME
+OLD_AGE_AND_SENILITY|OldAgeandSenility|BOTH,MEDICAL
+OLD_NEW_YORK|OldNewYork|SOFTCOVER,HISTORY
+OLIVER_TWIST|OliverTwist|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+ON_THE_ORIGIN_OF_SPECIES|OntheOriginofSpecies|HARDCOVER,CLASSIC,CLASSIC_NONFICTION
+ON_THE_TRAIL_OF_JUAN_SANCHEZ|OntheTrailofJuanSanchez|SOFTCOVER,TRUE_CRIME
+ON_TOUR_WITH_JOE_JOHNSON|OnTourWithJoeJohnson|BOTH,MUSIC
+ONE_FRAME_AT_A_TIME|OneFrameataTime|SOFTCOVER,CINEMA
+ONE_O_ONE_BEAUTIFUL_OUTFIT_IDEAS|101BeautifulOutfitIdeas|BOTH,FASHION
+ONE_O_ONE_MORE_BEAUTIFUL_OUTFIT_IDEAS|101MOREBeautifulOutfitIdeas|SOFTCOVER,FASHION
+ONE_SMALL_STEP_THE_APOLLO_STORY|OneSmallStepTheApolloStory|BOTH,SCHOOL_TEXTBOOK,HISTORY
+ONE_STREET_AT_A_TIME|OneStreetAtaTime|SOFTCOVER,POLITICS
+OOH_MATRON_A_TRUE_STORY_OF_LUST|OohMatronATrueStoryofLust|SOFTCOVER,SEXY
+OPERATION_FORT_KNOX|OperationFortKnox|SOFTCOVER,THRILLER
+OPTICAL_ILLUSIONS|OpticalIllusions|BOTH,CHILDS_PICTURE_SPECIAL
+ORATIONS_OF_CICERO|OrationsofCicero|SOFTCOVER,HISTORY,CLASSIC
+ORIGINS_OF_THE_MOON|OriginsoftheMoon|SOFTCOVER,SCIENCE
+OSCC_YEARBOOK_1991|OSCCYearbook1991|HARDCOVER,SPORTS
+OSCC_YEARBOOK_1992|OSCCYearbook1992|HARDCOVER,SPORTS
+OTHELLO|Othello|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+OUR_FAILING_INFRASTRUCTURE|OurFailingInfrastructure|SOFTCOVER,POLITICS
+OUR_FALSE_HISTORIES|OurFalseHistories|SOFTCOVER,HISTORY
+OUR_FRIEND_THE_MOON|OurFriendtheMoon|SOFTCOVER,CHILDS_PICTURE_SPECIAL
+OUR_GREEN_EARTH|OurGreenEarth|SOFTCOVER,SCHOOL_TEXTBOOK,SCIENCE,NATURE
+OUR_LIBERAL_FOUNDING_FATHERS|OurLiberalFoundingFathers|SOFTCOVER,POLITICS
+OUR_LORD_CELEBRITY|OurLordCelebrity|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+OUR_WAY_A_NEW_RELIGION_COMMUNITY_YOU_CAN_JOIN|OurWayANewreligionCommunityYOUCanJoin|SOFTCOVER,QUIGLEY,CONSPIRACY
+OUT_OF_THE_AIRLOCK|OutoftheAirlock|SOFTCOVER,ADVENTURE_NON_FICTION
+OVER_THE_ABYSS|OvertheAbyss|SOFTCOVER,SPORTS
+OZYMANDIAS_AND_OTHER_POEMS|OzymandiasandOtherPoems|BOTH,CLASSIC_FICTION,CLASSIC
+P_PROGRAMMING_FOR_BEGINNERS|PProgrammingForBeginners|SOFTCOVER,SCHOOL_TEXTBOOK,COMPUTER
+PAINTING_FOR_ANYONE|PaintingforAnyone|SOFTCOVER,ART
+PAINTING_WITH_OILS|PaintingwithOils|SOFTCOVER,ART
+PAINTING_WITH_WATERCOLORS|PaintingwithWatercolors|SOFTCOVER,ART
+PANSY_BOLTON|PansyBolton|SOFTCOVER,HORROR
+PAPA_ALPHA_TANGO|PapaAlphaTango|SOFTCOVER,ADVENTURE_NON_FICTION,MILITARY
+PARIS_RUNWAY_DIARIES|ParisRunwayDiaries|SOFTCOVER,FASHION
+PATHOLOGY_OF_COMMON_VIRUSES|PathologyofCommonViruses|BOTH,MEDICAL
+PATHS_TO_FREEDOM_THE_UNDERGROUND_RAILROAD|PathstoFreedomTheUndergroundRailroad|BOTH,HISTORY
+PATIENT_CARE|PatientCare|HARDCOVER,MEDICAL
+PAULA_AND_THE_PANDA|PaulaandthePanda|SOFTCOVER,CHILDS
+PEDIATRICS|Pediatrics|BOTH,MEDICAL
+PENCIL_DRAWING_GUIDE|PencilDrawingGuide|BOTH,ART
+PETER_PAN|PeterPan|SOFTCOVER,CLASSIC_FICTION,CLASSIC,CHILDS
+PHILOSOPHIES_OF_THE_OLD_WORLD|PhilosophiesoftheOldWorld|SOFTCOVER,PHILOSOPHY,HISTORY,RELIGION
+PHOTO_FINISH|PhotoFinish|SOFTCOVER,SPORTS
+PHOTOFIT|Photofit|BOTH,CRIME_FICTION
+PHOTOGRAPHING_THE_HUMAN_BODY|PhotographingtheHumanBody|BOTH,PHOTO_SPECIAL
+PIANO_FOR_BEGINNERS|PianoforBeginners|HARDCOVER,MUSIC
+PICASSO_AND_CUBISM|PicassoandCubism|SOFTCOVER,ART
+PINNED_DOWN|PinnedDown|SOFTCOVER,SPORTS
+PISTOLS_AT_MIDNIGHT|PistolsatMidnight|SOFTCOVER,WESTERN
+PITCHING_OUT|PitchingOut|SOFTCOVER,BASEBALL,SPORTS
+PLANET_OF_DREAMS|PlanetofDreams|SOFTCOVER,SCIFI
+PLANET_OF_THE_DAFFODILS|PlanetoftheDaffodils|SOFTCOVER,SCIFI
+PLASTIC_SURGERY|PlasticSurgery|HARDCOVER,MEDICAL
+PLEISTOCENE_LAND|PleistoceneLand|BOTH,GENERAL_FICTION
+POKER_FOR_BEGINNERS|PokerforBeginners|SOFTCOVER,SPORTS
+POKER_TIPS_STRAIGHT_FROM_THE_STRIP|PokerTipsStraightfromtheStrip|BOTH,SPORTS
+POLICE_REFORMS|PoliceReforms|BOTH,POLICING
+POLICING_AND_THE_CONSTITUTION|PolicingandtheConstitution|SOFTCOVER,POLICING,LEGAL
+POLICING_MODERN_AMERICA|PolicingModernAmerica|BOTH,POLICING
+POLITICS|Politics|HARDCOVER,POLITICS,CLASSIC,CLASSIC_NONFICTION
+POLLS_AND_COLLEGES_HOW_ELECTIONS_WORK|PollsandCollegesHowElectionsWork|SOFTCOVER,POLITICS
+POST_IMPRESSIONISM_A_PRIMER|PostImpressionismAPrimer|SOFTCOVER,ART
+PRAISE_THROUGH_SONG|PraiseThroughSong|SOFTCOVER,MUSIC,RELIGION
+PREGNANCY_AND_NEWBORN_BABY_GUIDE|PregnancyandNewbornBabyGuide|BOTH,MEDICAL
+PREGNANCY_CARE|PregnancyCare|BOTH,MEDICAL
+PREPARING_FOR_THE_FUTURE|PreparingFortheFuture|SOFTCOVER,TEENS
+PRIDE_AND_PREJUDICE|PrideandPrejudice|BOTH,CLASSIC_FICTION,ROMANCE,CLASSIC
+PRINCIPAL_DOCTRINES|PrincipalDoctrines|HARDCOVER,PHILOSOPHY,CLASSIC,CLASSIC_NONFICTION
+PROM_OUTFITS_FOR_HIM_AND_HER|PromOutfitsForHimandHer|SOFTCOVER,TEENS
+PROPERTY_LAW_A_SHORT_GUIDE|PropertyLawAShortGuide|HARDCOVER,LEGAL,POLITICS
+PUCK_OFF_THE_LIFE_OF_A_HOCKEY_REBEL|PuckOffTheLifeofaHockeyRebel|SOFTCOVER,SPORTS
+PUNCHING_ABOVE_MY_WEIGHT|PunchingAboveMyWeight|BOTH,SPORTS
+QPR_IN_THEIR_OWN_WORDS|QPRInTheirOwnWords|SOFTCOVER,SPORTS
+QUARTERBACK_FULL_LIFE|QuarterbackFullLife|SOFTCOVER,SPORTS
+QUESTIONABLE_ETHICS_THE_RIVERSIDE_RANGERS_STORY|QuestionableEthicsTheRiversideRangersStory|BOTH,BASEBALL,SPORTS
+RAILROADED|Railroaded|BOTH,WESTERN
+RALLYING_HANDBOOK|RallyingHandbook|SOFTCOVER,SPORTS
+RAMPANT|Rampant|SOFTCOVER,ROMANCE
+RAPS_N_RHYMES|RapsnRhymes|BOTH,MUSIC
+RAQUEL_ROGERS_THE_BLOND_BOMBSHELL|RaquelRogersTheBlondBombshell|SOFTCOVER,CINEMA
+REAGAN_ACTING_PRESIDENT|ReaganActingPresident|HARDCOVER,BIOGRAPHY,HISTORY
+REAL_LIFE_SHARK_ATTACKS|RealLifeSharkAttacks|SOFTCOVER,ADVENTURE_NON_FICTION
+RED_EUROPE_A_NOVEL_FROM_ANOTHER_HISTORY|RedEuropeANovelFromAnotherHistory|SOFTCOVER,SCIFI
+RED_RING_OF_FIRE_THE_COMING_PACIFIC_RIM_DISASTER|RedRingofFireTheComingPacificRimDisaster|SOFTCOVER,CONSPIRACY
+RED_WHITE_AND_BLOWN_UP|RedWhiteandBlownUp|BOTH,MILITARY
+REMBRANDT|Rembrandt|SOFTCOVER,ART
+REPORTING_CORRUPTION|ReportingCorruption|BOTH,POLICING
+REVELATIONS_PASTOR_FUTURE|RevelationsPastorFuture|SOFTCOVER,RELIGION
+RHINO_HORN_A_CHINESE_CURE|RhinoHornAChineseCure|SOFTCOVER,QUACKERY
+RHODE_ISLAND_ROMANCE|RhodeIslandRomance|BOTH,ROMANCE
+RIGHTS_OF_MAN|RightsofMan|HARDCOVER,HISTORY,CLASSIC
+RITUALS_OF_LUCIFER|RitualsofLucifer|HARDCOVER,OCCULT
+RIVERSIDE_RANGERS_A_HISTORY_OF_HEROES|RiversideRangersAHistoryofHeroes|SOFTCOVER,BASEBALL,SPORTS
+ROBINSON_CRUSOE|RobinsonCrusoe|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+ROMA_INVICTA|RomaInvicta|BOTH,HISTORY
+ROMEO_AND_JULIET|RomeoandJuliet|SOFTCOVER,CLASSIC_FICTION,ROMANCE,CLASSIC
+ROUNDWORLD|Roundworld|SOFTCOVER,FANTASY
+ROUTE_66|Route66|HARDCOVER,TRAVEL
+RUDY_GRADY_THE_LOUISVILLE_LEGEND|RudyGradyTheLouisvilleLegend|BOTH,SPORTS
+RUGBY_EUROPEAN_FOOTBALL|RugbyEuropeanFootball|SOFTCOVER,SPORTS
+RUNNING_A_DATABASE|RunningADatabase|SOFTCOVER,COMPUTER
+RUNNING_OUT_OF_AIR|RunningOutofAir|SOFTCOVER,SCIFI
+RUNNING_YOUR_TROUBLES_AWAY|RunningYourTroublesAway|SOFTCOVER,SPORTS,SELF_HELP
+SADDAMS_FORCES|SaddamsForces|SOFTCOVER,MILITARY
+SAFARI|Safari|BOTH,PHOTO_SPECIAL
+SALOME|Salome|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+SALOON_SHOWDOWN|SaloonShowdown|SOFTCOVER,WESTERN
+SAMURAI_OF_SLAFTOP_X|SamuraiofSlaftopX|BOTH,FANTASY
+SAND|Sand|SOFTCOVER,SCIFI
+SATANS_PUPPETS_THE_TRUTH_BEHIND_THE_LARGEST_CHURCHES|SatansPuppetsTheTruthBehindtheLargestChurches|SOFTCOVER,QUIGLEY,CONSPIRACY
+SAY_CAN_YOU_SEE|SayCanYouSee|SOFTCOVER,MILITARY
+SCENIC_VISTAS|ScenicVistas|BOTH,PHOTO_SPECIAL
+SCOPE|Scope|SOFTCOVER,THRILLER
+SCOTTISH_TRAILS|ScottishTrails|HARDCOVER,TRAVEL
+SCREAM_QUEEN|ScreamQueen|SOFTCOVER,CINEMA
+SCULPTURE_FOR_ANYONE|SculptureforAnyone|SOFTCOVER,ART
+SEARCH_FOR_THE_ZODIAC|SearchfortheZodiac|SOFTCOVER,TRUE_CRIME
+SEARCHING_FOR_EVIDENCE|SearchingforEvidence|BOTH,POLICING
+SECOND_AMENDMENT_FIRST_RIGHT|SecondAmendmentFirstRight|SOFTCOVER,HASS,POLITICS
+SECRETS_OF_A_PERFECT_MARRIAGE|SecretsofaPerfectMarriage|SOFTCOVER,RELATIONSHIP
+SECRETS_OF_EVERYDAY_CLOTHES|SecretsofEverydayClothes|BOTH,FASHION
+SECRETS_OF_GOLF_COURSE_DESIGN|SecretsofGolfCourseDesign|SOFTCOVER,SPORTS,GOLF
+SECRETS_OF_THE_RALEIGH_INCIDENT|SecretsoftheRaleighIncident|SOFTCOVER,CONSPIRACY
+SECRETS_OF_THE_SURGEONS|SecretsoftheSurgeons|SOFTCOVER,QUACKERY
+SECURING_THE_EVIDENCE|SecuringtheEvidence|BOTH,POLICING
+SEEING_THE_HOLY_SPIRIT|SeeingtheHolySpirit|SOFTCOVER,RELIGION
+SEEING_THROUGH_STEREOTYPES|SeeingThroughStereotypes|HARDCOVER,POLICING
+SEEING_TO_THEIR_EVERY_NEED|SeeingtoTheirEveryNeed|SOFTCOVER,SEXY
+SELECT_BIBLE_PASSAGES|SelectBiblePassages|HARDCOVER,RELIGION
+SELF_RELIANCE_AND_OTHER_ESSAYS|SelfRelianceandOtherEssays|BOTH,CLASSIC
+SENSE_AND_SENSIBILITY|SenseandSensibility|BOTH,CLASSIC_FICTION,ROMANCE,CLASSIC
+SENT_OFF_THE_STORY_OF_ROY_BUNN|SentOffTheStoryofRoyBunn|SOFTCOVER,SPORTS
+SERMON_ON_THE_MOUNT|SermonontheMount|HARDCOVER,RELIGION
+SETTLERS_HO|SettlersHo|SOFTCOVER,WESTERN
+SEVEN_CORPORATE_PRINCIPLES|SevenCorporatePrinciples|HARDCOVER,BUSINESS
+SEVENTEEN_TIMES_HUMANITY_ALMOST_WENT_EXTINCT|17TimesHumanityAlmostWentEXTINCT|SOFTCOVER,ADVENTURE_NON_FICTION
+SEVERED_WIGS_THE_FRENCH_REVOLUTION|SeveredWigsTheFrenchRevolution|HARDCOVER,HISTORY,MILITARY,MILITARY_HISTORY
+SEXUALLY_TRANSMITTED_DISEASES|SexuallyTransmittedDiseases|BOTH,MEDICAL
+SEXY_SECRETS_OF_THE_STARS|SexySecretsoftheStars|SOFTCOVER,SEXY
+SHELLFISH_OF_THE_ATLANTIC|ShellfishoftheAtlantic|SOFTCOVER,NATURE
+SHIPS_AND_GUNS|ShipsandGuns|HARDCOVER,MILITARY
+SHIPWRECKS_AND_COMMENTARIES|ShipwrecksandCommentaries|HARDCOVER,CLASSIC
+SILAS_MARNER|SilasMarner|HARDCOVER,CLASSIC_FICTION,CLASSIC
+SING_AWAY_THE_WAR|SingAwaytheWar|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+SING_LIKE_THE_PROS|SingLikethePros|BOTH,MUSIC
+SING_ONCE_MORE|SingOnceMore|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+SINGING_THROUGH_THE_PAIN|SingingThroughthePain|BOTH,BIOGRAPHY,TEENS,SELF_HELP,MUSIC
+SINSILLA_THE_GREATEST_METAL_BAND_OF_ALL_TIME|SinsillaTheGreatestMetalBandofAllTime|SOFTCOVER,BIOGRAPHY,MUSIC
+SIX_SHOOTER_AND_LITTLE_GREEN|SixShooterandLittleGreen|SOFTCOVER,WESTERN
+SKATING_AND_GRINDING|SkatingandGrinding|SOFTCOVER,SPORTS
+SLAM_DUNK|SlamDunk|SOFTCOVER,SPORTS
+SLAVES_OF_ARNOK_DWARF_EMPIRE|SlavesofArnokDwarfEmpire|BOTH,FANTASY
+SLOW_DESCENT|SlowDescent|SOFTCOVER,SCIFI
+SMALL_BLESSINGS_LIFE_IN_A_CONVENT|SmallBlessingsLifeinaConvent|BOTH,RELIGION
+SMILE_ACROSS_THE_AISLE|SmileAcrossTheAisle|SOFTCOVER,POLITICS
+SNOW_ON_THE_MOUNTAIN|SnowontheMountain|BOTH,GENERAL_FICTION
+SOLAR_FLARES_AN_APOCALYPTIC_DANGER|SolarFlaresAnApocalypticDanger|SOFTCOVER,CONSPIRACY
+SPACE_COMMANDO_TAKEOVER|SpaceCommandoTakeover|SOFTCOVER,SCIFI
+SPACE_CREW_ATTACK_OF_THE_JANSARIANS|SpaceCrewAttackoftheJansarians|SOFTCOVER,SCIFI
+SPACE_CREW_TRAIL_OF_OLLARFS_PYRAMID|SpaceCrewTrailofOllarfsPyramid|SOFTCOVER,SCIFI
+SPACE_CREW_WHO_STOLE_THE_SILK_ROAD|SpaceCrewWhoStoletheSilkRoad|SOFTCOVER,SCIFI
+SPACE_IS_IT_TOO_BIG|SpaceIsitTooBig|SOFTCOVER,SCIENCE
+SPAWNLOOT_DESOLATION|SpawnlootDesolation|BOTH,HORROR
+SPEAK_TO_THE_ANGELS|SpeaktotheAngels|BOTH,OCCULT
+SPECIAL_FORCES_THE_SHARP_EDGE_OF_FREEDOM|SpecialForcesTheSharpEdgeofFreedom|BOTH,HISTORY,MILITARY,MILITARY_HISTORY
+SPECTRAL_SEVEN|SpectralSeven|SOFTCOVER,THRILLER
+SPIDERS_AND_SNAKES|SpidersandSnakes|HARDCOVER,NATURE
+SPIKE_MOUNTAIN|SpikeMountain|SOFTCOVER,FANTASY
+SPORTS_2000_WHAT_THE_FUTURE_MAY_HOLD|Sports2000WhattheFutureMayHold|SOFTCOVER,SPORTS
+SPORTS_OF_THE_ANCIENTS|SportsoftheAncients|SOFTCOVER,SPORTS
+SPORTS_PHOTOGRAPHY|SportsPhotography|BOTH,PHOTO_SPECIAL
+SPOT_THE_CLUES|SpottheClues|BOTH,CHILDS_PICTURE_SPECIAL
+SPOTS_AND_SHAVING_WHAT_I_WISH_I_KNEW|SpotsandShavingWhatIWishIKnew|SOFTCOVER,TEENS
+SPRINTING_TOWARD_FREEDOM|SprintingTowardFreedom|SOFTCOVER,SPORTS
+STALIN_THE_RED_CONQUEROR|StalinTheRedConqueror|BOTH,BIOGRAPHY,HISTORY,MILITARY
+STATE_LAW_GUIDE|StateLawGuide|HARDCOVER,LEGAL,POLITICS
+STEALTH_AIRCRAFT_A_HISTORY|StealthAircraftAHistory|BOTH,MILITARY
+STEAMSHIP_HURRICANE_AN_INSIDE_LOOK|SteamshipHurricaneAnInsideLook|BOTH,BIOGRAPHY,TEENS,MUSIC
+STOCK_TRADING_TIPS_FROM_A_WALL_STREET_MILLIONAIRE|StockTradingTipsFromaWallStreetMillionaire|HARDCOVER,BUSINESS
+STOP_CRYING_START_LIVING|StopCryingStartLiving|SOFTCOVER,SAD_NON_FICTION,SELF_HELP
+STOP_CURSING_MOMMY|StopCursingMommy|SOFTCOVER,SAD_NON_FICTION
+STUCK|Stuck|BOTH,GENERAL_FICTION
+STUDY_LESS_STUDY_BETTER|StudyLessStudyBetter|SOFTCOVER,TEENS
+STUDY_NOTES_FROM_A_STRAIGHT_A_STUDENT|StudyNotesFromaStraightAStudent|SOFTCOVER,TEENS
+STYLE_ICONS|StyleIcons|BOTH,PHOTO_SPECIAL
+SUE_AND_COUNTERSUE|SueandCountersue|SOFTCOVER,LEGAL,POLITICS
+SUFFERING_AND_SIN_WHAT_IS_GODS_PLAN|SufferingandSinWhatisGodsPlan|SOFTCOVER,RELIGION
+SUFFRAGETTES_DEEDS_NOT_WORDS|SuffragettesDeedsNotWords|SOFTCOVER,POLITICS
+SUITED_AND_BOOTED_SUCCEED_WITH_THE_RIGHT_CLOTHES|SuitedandBootedSucceedWiththeRightClothes|SOFTCOVER,SELF_HELP,FASHION
+SUITS_AND_TOP_HATS|SuitsandTopHats|BOTH,FASHION
+SURFING_ONLINE_FUN_FOR_THE_WHOLE_FAMILY|SurfingOnlineFunForTheWholeFamily|SOFTCOVER,COMPUTER
+SURGERY_THROUGH_YOUR_GUARDIAN_ANGEL|SurgeryThroughYourGuardianAngel|SOFTCOVER,NEW_AGE,QUACKERY
+SURRENDER_OF_THE_SIOUX|SurrenderoftheSioux|SOFTCOVER,WESTERN
+SURVIVING_SATS|SurvivingSATs|SOFTCOVER,TEENS
+SURVIVING_TORNADOES|SurvivingTornadoes|SOFTCOVER,ADVENTURE_NON_FICTION
+SWAT_A_NEW_APPROACH|SWATANewApproach|HARDCOVER,POLICING
+TALES_FROM_THE_FRONTLINES|TalesFromtheFrontlines|SOFTCOVER,MILITARY
+TALES_OF_THE_EARP_BROTHERS|TalesoftheEarpBrothers|SOFTCOVER,WESTERN
+TALKING_TO_OTHER_TEENS|TalkingtoOtherTeens|SOFTCOVER,TEENS
+TANGO_DELTA|TangoDelta|SOFTCOVER,THRILLER
+TANKS_AND_PLANES|TanksandPlanes|HARDCOVER,MILITARY
+TAO_TE_CHING|TaoTeChing|BOTH,PHILOSOPHY,CLASSIC
+TAURUS_MEETS_LEO_AN_ASTROLOGICAL_GUIDE_TO_LOVE|TaurusMeetsLeoAnAstrologicalGuidetoLove|SOFTCOVER,RELATIONSHIP
+TEA_WITH_TEDDY|TeaWithTeddy|HARDCOVER,CHILDS
+TEAM_AIDENS|Teamaidens|BOTH,FANTASY
+TECH_GENIUS_THE_KIRRUS_STORY|TechGeniusTheKirrusStory|BOTH,BIOGRAPHY,COMPUTER
+TEN_ZERO_ONE_DAYS_AT_THE_CINEMA|1001DaysattheCinema|SOFTCOVER,CINEMA
+TENDER_BUTTONS|TenderButtons|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+TENDING_GOALS|TendingGoals|SOFTCOVER,SPORTS
+TENNESSEE_TEMPTATION|TennesseeTemptation|BOTH,ROMANCE
+TERRAFORM|Terraform|BOTH,SCIFI
+TEXAS_TURMOIL|TexasTurmoil|BOTH,ROMANCE
+THANK_GOD_FOR_UNIONS|ThankGodforUnions|SOFTCOVER,POLITICS
+THE_ADDIS_ABABA_INJUNCTION|TheAddisAbabaInjunction|SOFTCOVER,THRILLER
+THE_ADVENTURES_OF_PINOCCHIO|TheAdventuresofPinocchio|BOTH,CLASSIC_FICTION,CLASSIC,CHILDS
+THE_ADVENTURES_OF_TOM_SAWYER|TheAdventuresofTomSawyer|BOTH,CLASSIC_FICTION,CLASSIC,CHILDS
+THE_ADVENTURES_OF_TOOKS_BEAR|TheAdventuresofTooksBear|BOTH,CHILDS
+THE_AENEID|TheAeneid|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+THE_AGE_OF_INNOCENCE|TheAgeofInnocence|HARDCOVER,CLASSIC_FICTION,CLASSIC
+THE_ALACATRAZ_REVELATION|TheAlacatrazRevelation|SOFTCOVER,GENERAL_FICTION
+THE_ALCATRAZ_REVELATION|TheAlcatrazRevelation|SOFTCOVER,HORROR
+THE_AMERICAN_CRISIS|TheAmericanCrisis|HARDCOVER,CLASSIC
+THE_AMERICAN_JUSTICE_SYSTEM|TheAmericanJusticeSystem|SOFTCOVER,POLICING
+THE_AMERICAS_BEFORE_COLUMBUS|TheAmericasBeforeColumbus|BOTH,SCHOOL_TEXTBOOK,HISTORY
+THE_ANGELS_ARENT_THERE|TheAngelsArentThere|BOTH,SCIENCE
+THE_ANTI_FEDERALIST_PAPERS|TheAntiFederalistPapers|HARDCOVER,HISTORY,CLASSIC,CLASSIC_NONFICTION
+THE_ART_OF_WAR|TheArtofWar|HARDCOVER,HISTORY,CLASSIC,CLASSIC_NONFICTION,MILITARY
+THE_AUTOBIOGRAPHY_OF_BENJAMIN_FRANKLIN|TheAutobiographyofBenjaminFranklin|HARDCOVER,HISTORY,CLASSIC,CLASSIC_NONFICTION
+THE_BACTERIA_FARMERS|TheBacteriaFarmers|BOTH,SCIFI
+THE_BARBER_OF_SEVILLE|TheBarberofSeville|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+THE_BATTLE_OF_THE_SOMME|TheBattleoftheSomme|BOTH,HISTORY,MILITARY,MILITARY_HISTORY
+THE_BEAUTY_OF_AFRICA|TheBeautyofAfrica|SOFTCOVER,TRAVEL
+THE_BEST_SPORTS_TEAMS_OF_ALL_TIME|TheBestSportsTeamsofAllTime|HARDCOVER,SPORTS
+THE_BIBLE|TheBible|BOTH,RELIGION,BIBLE
+THE_BIG_BOOK_OF_SCIENCE|TheBigBookofScience|HARDCOVER,SCHOOL_TEXTBOOK,CHILDS
+THE_BIRTH_OF_MODERN_HATE|TheBirthofModernHate|BOTH,HISTORY
+THE_BIRTH_OF_NUMBERS|TheBirthofNumbers|SOFTCOVER,SCIENCE
+THE_BLACK_ARTS|TheBlackArts|BOTH,OCCULT
+THE_BLOOD|TheBlood|HARDCOVER,MEDICAL
+THE_BOOK_OF_HEALING|TheBookofHealing|BOTH,PHILOSOPHY,CLASSIC,CLASSIC_NONFICTION
+THE_BOOK_OF_INGENIOUS_MECHANICAL_DEVICES|TheBookofIngeniousMechanicalDevices|BOTH,CLASSIC,CLASSIC_NONFICTION
+THE_BOY_BAND_HANDBOOK|TheBoyBandHandbook|BOTH,TEENS,MUSIC
+THE_BRAVE_LAKOTA|TheBraveLakota|SOFTCOVER,WESTERN
+THE_BRIEFCASE|TheBriefcase|BOTH,THRILLER
+THE_BRITS_ARE_BACK|TheBritsAreBack|BOTH,MUSIC
+THE_BROTHERS_KARAMAZOV|TheBrothersKaramazov|BOTH,CLASSIC_FICTION,CLASSIC
+THE_CALL_OF_CTHULHU|TheCallofCthulhu|SOFTCOVER,CLASSIC_FICTION,HORROR,CLASSIC
+THE_CALL_OF_THE_WILD|TheCalloftheWild|HARDCOVER,CLASSIC_FICTION,CLASSIC
+THE_CAR_CRASH_THAT_CHANGED_MY_LIFE|TheCarCrashThatChangedMyLife|BOTH,SAD_NON_FICTION
+THE_CASK_OF_AMONTILLADO|TheCaskofAmontillado|HARDCOVER,CLASSIC_FICTION,HORROR,CLASSIC
+THE_CHERRY_ORCHARD|TheCherryOrchard|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+THE_CHOCTAWS_OF_MULE_FOREST|TheChoctawsofMuleForest|SOFTCOVER,WESTERN
+THE_CLASSIFIED_SECRETS_OF_WEIGHT_LOSS|TheClassifiedSecretsofWeightLoss|SOFTCOVER,DIET
+THE_CLUMSY_MISTER|TheClumsyMister|BOTH,CHILDS_PICTURE_SPECIAL
+THE_COMING_CATACLYSM_REPENT_AND_BE_SAVED|TheComingCataclysmRepentandBeSaved|SOFTCOVER,QUIGLEY,HISTORY,CONSPIRACY
+THE_COMING_PANDEMIC|TheComingPandemic|SOFTCOVER,CONSPIRACY
+THE_COMING_POLITICAL_CRISIS|TheComingPoliticalCrisis|BOTH,POLITICS
+THE_COMPLETE_MELVILLE_MEDICAL_DIET|TheCompleteMelvilleMedicalDiet|SOFTCOVER,DIET
+THE_CORN_MAZE_SLAYINGS|TheCornMazeSlayings|SOFTCOVER,TRUE_CRIME
+THE_COUNT_OF_MONTE_CRISTO|TheCountofMonteCristo|BOTH,CLASSIC_FICTION,CLASSIC
+THE_CRAFT_OF_TRADING|TheCraftofTrading|SOFTCOVER,BUSINESS
+THE_CRYING_OF_THE_FOXES|TheCryingoftheFoxes|SOFTCOVER,HORROR
+THE_CUBAN_MISSILE_WAR|TheCubanMissileWar|SOFTCOVER,SCIFI
+THE_CURING_PRAYER|TheCuringPrayer|SOFTCOVER,NEW_AGE,QUACKERY
+THE_CURTAIN|TheCurtain|BOTH,GENERAL_FICTION
+THE_DARK_SIDE_OF_USENETS|TheDarkSideofUsenets|SOFTCOVER,COMPUTER
+THE_DISAPPEARANCE_OF_BRENDA_AND_COLLEEN_BUSH|TheDisappearanceofBrendaandColleenBush|SOFTCOVER,SAD_NON_FICTION,TRUE_CRIME
+THE_DIVINE_COMEDY|TheDivineComedy|SOFTCOVER,CLASSIC_FICTION,CLASSIC,RELIGION
+THE_DOG_GOBLIN_COMPANION|TheDogGoblinCompanion|SOFTCOVER,CINEMA
+THE_DOLL_HOUSE|TheDollHouse|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+THE_DONKEY_AND_CART|TheDonkeyandCart|SOFTCOVER,GENERAL_FICTION
+THE_DREADED_KNOCK|TheDreadedKnock|BOTH,GENERAL_FICTION
+THE_DUBLIN_CONFRONTATION|TheDublinConfrontation|SOFTCOVER,THRILLER
+THE_EASTERN_FRONT|TheEasternFront|HARDCOVER,HISTORY,MILITARY,MILITARY_HISTORY
+THE_EMERALD_ISLE|TheEmeraldIsle|HARDCOVER,TRAVEL
+THE_EMPTY_OCEANS|TheEmptyOceans|SOFTCOVER,SCIFI
+THE_END_OF_ALL_DANGERS|TheEndofAllDangers|SOFTCOVER,THRILLER
+THE_END_OF_OTHER_LIVES|TheEndOfOtherLives|SOFTCOVER,SAD_NON_FICTION
+THE_EYE_POPPER|TheEyePopper|SOFTCOVER,HORROR
+THE_FALL_OF_THE_ROMAN_EMPIRE|TheFalloftheRomanEmpire|HARDCOVER,HISTORY,CLASSIC,CLASSIC_NONFICTION
+THE_FALLACY_OF_MODERN_LIFE|TheFallacyofModernLife|SOFTCOVER,QUIGLEY,CONSPIRACY
+THE_FEDERALIST_PAPERS|TheFederalistPapers|HARDCOVER,HISTORY,CLASSIC,CLASSIC_NONFICTION
+THE_FEELING_OF_LOVE|TheFeelingofLove|SOFTCOVER,ROMANCE
+THE_FILL_YOUR_TOILET_WITH_GRAVY_DIET|TheFillYourToiletWithGravyDiet|SOFTCOVER,DIET
+THE_FIRST_OLYMPICS|TheFirstOlympics|SOFTCOVER,SPORTS
+THE_FOLKLORE_OF_KNOX|TheFolkloreofKnox|BOTH,OCCULT,HISTORY
+THE_FOREST_CABIN_MASSACRE|TheForestCabinMassacre|SOFTCOVER,TRUE_CRIME
+THE_FORGETFUL_MISS|TheForgetfulMiss|BOTH,CHILDS_PICTURE_SPECIAL
+THE_FORTY_CABBAGES_A_DAY_DIET|TheFortyCabbagesADayDiet|SOFTCOVER,DIET
+THE_FOUR_BOOKS|TheFourBooks|HARDCOVER,PHILOSOPHY,CLASSIC,CLASSIC_NONFICTION
+THE_FRENCH_RESISTANCE|TheFrenchResistance|BOTH,MILITARY,MILITARY_HISTORY
+THE_GETAWAY|TheGetaway|SOFTCOVER,CRIME_FICTION
+THE_GHOST_DANCE|TheGhostDance|SOFTCOVER,WESTERN
+THE_GLOWING_OHIO_RADIOACTIVE_WASTE_IN_OUR_WATER|TheGlowingOhioRadioactiveWasteinOurWater|SOFTCOVER,CONSPIRACY
+THE_GODS_OF_PEGANA|TheGodsofPegana|HARDCOVER,CLASSIC_FICTION,FANTASY,CLASSIC
+THE_GRAND_DAME|TheGrandDame|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+THE_GREAT_GATSBY|TheGreatGatsby|BOTH,CLASSIC_FICTION,CLASSIC
+THE_HAPPY_MISS|TheHappyMiss|BOTH,CHILDS_PICTURE_SPECIAL
+THE_HAUNTING_OF_THE_DERRIN_HOTEL|TheHauntingoftheDerrinHotel|BOTH,HORROR
+THE_HEIR_TO_CHRIST_MY_STORY|TheHeirtoChristMyStory|SOFTCOVER,QUIGLEY,CONSPIRACY
+THE_HERMETIC_PHILOSOPHY|TheHermeticPhilosophy|SOFTCOVER,OCCULT
+THE_HIGHWAYS_OF_KNOX_COUNTRY|TheHighwaysofKnoxCountry|SOFTCOVER,ROMANCE
+THE_HISTORY_OF_ANIMATION|TheHistoryofAnimation|BOTH,ART
+THE_HOUND_OF_THE_BASKERVILLES|TheHoundoftheBaskervilles|HARDCOVER,CLASSIC_FICTION,CLASSIC,CRIME_FICTION
+THE_HUMAN_BODY_OUR_INSIDES|TheHumanBodyOurInsides|SOFTCOVER,SCIENCE
+THE_HUNGRY_MISTER|TheHungryMister|BOTH,CHILDS_PICTURE_SPECIAL
+THE_ILIAD|TheIliad|HARDCOVER,CLASSIC_FICTION,CLASSIC
+THE_IMMUNE_SYSTEM|TheImmuneSystem|BOTH,MEDICAL
+THE_IMPORTANCE_OF_BEING_EARNEST|TheImportanceofBeingEarnest|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+THE_INCREDIBLY_NAUSEOUS_BUTTERFLY|TheIncrediblyNauseousButterfly|BOTH,CHILDS_PICTURE_SPECIAL
+THE_INNOCENTS_ABROAD|TheInnocentsAbroad|BOTH,CLASSIC_FICTION,CLASSIC
+THE_ISLAMIC_GOLDEN_AGE|TheIslamicGoldenAge|BOTH,HISTORY
+THE_ISLAND_OF_DR_MOREAU|TheIslandofDrMoreau|BOTH,CLASSIC_FICTION,CLASSIC,SCIFI
+THE_ISLE_OF_PINES|TheIsleofPines|HARDCOVER,CLASSIC_FICTION,CLASSIC
+THE_ISTANBUL_FELICITATION|TheIstanbulFelicitation|SOFTCOVER,THRILLER
+THE_JUDGE|TheJudge|SOFTCOVER,THRILLER
+THE_KIDNAPPING_OF_KATHARINE_MCMULLEN|TheKidnappingofKatharineMcMullen|SOFTCOVER,TRUE_CRIME
+THE_LADY_IN_WARD_SIX|TheLadyinWardSix|SOFTCOVER,HORROR
+THE_LAND_OF_TUCKEDAWAY|TheLandofTuckedaway|BOTH,FANTASY,CHILDS
+THE_LANES_OF_KERRY|TheLanesofKerry|SOFTCOVER,GENERAL_FICTION
+THE_LAST_MAN|TheLastMan|BOTH,CLASSIC_FICTION,CLASSIC
+THE_LAZARUS_GENE|TheLazarusGene|BOTH,SCIENCE
+THE_LEGEND_OF_WILD_BILL_HICKOK|TheLegendofWildBillHickok|SOFTCOVER,WESTERN
+THE_LEONARD_BROTHERS_DUEL|TheLeonardBrothersDuel|SOFTCOVER,WESTERN
+THE_LIFE_AND_DEATH_OF_THE_BRITISH_EMPIRE|TheLifeandDeathoftheBritishEmpire|BOTH,HISTORY
+THE_LISBON_SWINDLE|TheLisbonSwindle|SOFTCOVER,THRILLER
+THE_LITTLE_BLACK_DRESS|TheLittleBlackDress|BOTH,FASHION
+THE_LORD_IN_EVERYDAY_LIFE|TheLordinEverydayLife|SOFTCOVER,RELIGION
+THE_LOVELY_GIANT_MAN|TheLovelyGiantMan|SOFTCOVER,CHILDS
+THE_MAGIC_HOODIE|TheMagicHoodie|BOTH,CHILDS
+THE_MAGIC_HOODIE_SIGNED|TheMagicHoodieSigned|HARDCOVER,CHILDS
+THE_MAGIC_OF_DOING_NOTHING|TheMagicofDoingNothing|SOFTCOVER,SELF_HELP
+THE_MARRIAGE_OF_FIGARO|TheMarriageofFigaro|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+THE_MASQUE_OF_THE_RED_DEATH|TheMasqueoftheRedDeath|HARDCOVER,CLASSIC_FICTION,HORROR,CLASSIC
+THE_MEANING_OF_DREAMS|TheMeaningofDreams|SOFTCOVER,OCCULT
+THE_MECCAN_ILLUMINATIONS|TheMeccanIlluminations|BOTH,PHILOSOPHY,CLASSIC,CLASSIC_NONFICTION
+THE_MESSY_MISS|TheMessyMiss|BOTH,CHILDS_PICTURE_SPECIAL
+THE_METAMORPHOSIS|TheMetamorphosis|BOTH,CLASSIC_FICTION,CLASSIC
+THE_MIGHTY_OAK|TheMightyOak|SOFTCOVER,NATURE
+THE_MILDEST_SALOON_IN_THE_WEST|TheMildestSaloonintheWest|SOFTCOVER,WESTERN
+THE_MILITARY_INDUSTRIAL_COMPLEX|TheMilitaryIndustrialComplex|SOFTCOVER,POLITICS
+THE_MODERATORS_ARCH_DUKES_REVENGE|TheModeratorsArchDukesRevenge|SOFTCOVER,CHILDS
+THE_MODERATORS_INTO_THE_CHAOS_ABYSS|TheModeratorsIntotheChaosAbyss|SOFTCOVER,CHILDS
+THE_MODERATORS_TALES_FROM_THE_ICE_PALACE|TheModeratorsTalesFromtheIcePalace|SOFTCOVER,CHILDS
+THE_MODERN_ARTS|TheModernArts|BOTH,PHOTO_SPECIAL
+THE_MOMENTS_OF_DARIUS|the_moments_of_darius|BOTH,BIOGRAPHY
+THE_MOJAVE|TheMojave|SOFTCOVER,NATURE
+THE_MONASTIC_LIFE|TheMonasticLife|BOTH,RELIGION
+THE_MUQADDIMAH|TheMuqaddimah|BOTH,PHILOSOPHY,CLASSIC,CLASSIC_NONFICTION
+THE_MURDER_OF_GWEN_STAHL|TheMurderofGwenStahl|SOFTCOVER,SAD_NON_FICTION,TRUE_CRIME
+THE_MURDER_OF_ROGER_ACKROYD|TheMurderofRogerAckroyd|HARDCOVER,CLASSIC_FICTION,CLASSIC
+THE_MYSTERIOUS_DEATH_OF_RAQUEL_ROGERS|TheMysteriousDeathofRaquelRogers|SOFTCOVER,CINEMA,TRUE_CRIME
+THE_NAUGHTY_MISTER|TheNaughtyMister|BOTH,CHILDS_PICTURE_SPECIAL
+THE_NEW_WORLD_ORDER|TheNewWorldOrder|SOFTCOVER,BIOGRAPHY,MILITARY
+THE_NIGHT_IN_QUESTION|TheNightinQuestion|BOTH,CRIME_FICTION
+THE_NIGHT_LONG_DAY|TheNightLongDay|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+THE_OBJECTION|TheObjection|BOTH,THRILLER
+THE_ODYSSEY|TheOdyssey|SOFTCOVER,CLASSIC_FICTION,HISTORY,CLASSIC
+THE_OMEGA_DEPARTMENT_GUIDE|TheOmegaDepartmentGuide|HARDCOVER,SCIFI
+THE_ONE_BITE_DIET|TheOneBiteDiet|SOFTCOVER,DIET
+THE_OPENING_ARGUMENT|TheOpeningArgument|BOTH,THRILLER
+THE_ORION_VARIANT|TheOrionVariant|SOFTCOVER,GENERAL_FICTION
+THE_OZONE_HOLE_HOAX|TheOzoneHoleHoax|SOFTCOVER,CONSPIRACY
+THE_OZONE_LAYER_OUR_COSMIC_SHIELD|TheOzoneLayerOurCosmicShield|SOFTCOVER,SCIENCE
+THE_PAIN_ISNT_FAKE_THE_REAL_WWC|ThePainIsntFakeTheRealWWC|SOFTCOVER,SPORTS
+THE_PAST_PRESENT_AND_FUTURE_OF_GENDER|ThePastPresentandFutureofGender|BOTH
+THE_PEOPLES_PRINCESS|ThePeoplesPrincess|SOFTCOVER,BIOGRAPHY
+THE_PICTURE_OF_DORIAN_GREY|ThePictureofDorianGrey|HARDCOVER,CLASSIC_FICTION,CLASSIC
+THE_PIGSKIN_LIFE|ThePigskinLife|SOFTCOVER,SPORTS
+THE_PILEDRIVER_IN_HIS_WORDS|ThePiledriverInHisWords|SOFTCOVER,SPORTS
+THE_PLAINS_SLAYINGS|ThePlainsSlayings|SOFTCOVER,WESTERN
+THE_PLAYBOY_OF_THE_WESTERN_WORLD|ThePlayboyoftheWesternWorld|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+THE_POETRY_OF_WILLIAM_BUTLER_YEATS|ThePoetryofWilliamButlerYeats|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+THE_POPES_SPY|ThePopesSpy|SOFTCOVER,THRILLER
+THE_POWER_OF_COMPUTERS|ThePowerofComputers|HARDCOVER,COMPUTER
+THE_PRINCE|ThePrince|HARDCOVER,HISTORY,CLASSIC,MILITARY
+THE_PRISONER_OF_CHILLON|ThePrisonerofChillon|BOTH,CLASSIC_FICTION,CLASSIC
+THE_PROPHET|TheProphet|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+THE_PURPLE_CLOUD|ThePurpleCloud|HARDCOVER,CLASSIC_FICTION,CLASSIC
+THE_QUANTUM_ZONE|TheQuantumZone|SOFTCOVER,SCIENCE
+THE_RAIN_AND_THE_FOOTSTEPS|TheRainandtheFootsteps|BOTH,GENERAL_FICTION
+THE_RAVEN_AND_OTHER_POEMS|TheRavenandOtherPoems|HARDCOVER,CLASSIC_FICTION,HORROR,CLASSIC
+THE_REAL_CURE_FOR_BALDNESS|TheREALCureforBaldness|SOFTCOVER,QUACKERY
+THE_RED_ROOM|TheRedRoom|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+THE_REDS_REBORN|TheRedsReborn|SOFTCOVER,THRILLER
+THE_REMEDIES_BIG_PHARMA_HIDES|TheRemediesBigPharmaHides|SOFTCOVER,CONSPIRACY,QUACKERY
+THE_RENAISSANCE|TheRenaissance|BOTH,PHOTO_SPECIAL
+THE_REPUBLIC|TheRepublic|HARDCOVER,POLITICS,HISTORY,CLASSIC
+THE_RIGHT_HAND|TheRightHand|SOFTCOVER,SCIFI
+THE_RIME_OF_THE_ANCIENT_MARINER|TheRimeoftheAncientMariner|BOTH,CLASSIC_FICTION,CLASSIC
+THE_RING_CYCLE|TheRingCycle|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+THE_RIVERSIDE_RIPPER|TheRiversideRipper|SOFTCOVER,TRUE_CRIME
+THE_SAD_LIFE_OF_VINCENT_VAN_GOGH|TheSadLifeofVincentVanGogh|SOFTCOVER,ART
+THE_SATANIST_COMMANDMENTS|TheSatanistCommandments|HARDCOVER,OCCULT
+THE_SCARLET_LETTER|TheScarletLetter|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+THE_SCIENCE_OF_SEDUCTION|TheScienceofSeduction|SOFTCOVER,SELF_HELP,SEXY,RELATIONSHIP
+THE_SCREAMS|TheScreams|BOTH,HORROR
+THE_SEAGULL|TheSeagull|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+THE_SECRET_GARDEN|TheSecretGarden|BOTH,CLASSIC_FICTION,CLASSIC
+THE_SECRET_LOVE_LANGUAGE|TheSecretLoveLanguage|SOFTCOVER,SEXY,RELATIONSHIP
+THE_SETTLEMENT|TheSettlement|BOTH,THRILLER
+THE_SEVENTH_TRUMPET|TheSeventhTrumpet|SOFTCOVER,THRILLER
+THE_SHADOW_OVER_INNSMOUTH|TheShadowoverInnsmouth|SOFTCOVER,CLASSIC_FICTION,HORROR,CLASSIC
+THE_SHADOWED_PLANE|TheShadowedPlane|SOFTCOVER,FANTASY
+THE_SHAPE_OF_FUTURE_WARS|TheShapeofFutureWars|SOFTCOVER,MILITARY
+THE_SHOTGUNS_OF_RUSTLERS_CREEK|TheShotgunsofRustlersCreek|SOFTCOVER,WESTERN
+THE_SHOWDOWN|TheShowdown|SOFTCOVER,HORROR
+THE_SIGN_OF_THE_FOUR|TheSignoftheFour|HARDCOVER,CLASSIC_FICTION,CLASSIC,CRIME_FICTION
+THE_SOCIAL_CONTRACT|TheSocialContract|HARDCOVER,POLITICS,CLASSIC
+THE_SOUL_A_SCIENTIFIC_STUDY|TheSoulAScientificStudy|SOFTCOVER,PHILOSOPHY,SCIENCE,NEW_AGE,RELIGION
+THE_STAGECOACH_MURDERS|TheStagecoachMurders|SOFTCOVER,WESTERN
+THE_STORY_OF_OIL|TheStoryofOil|BOTH,SCHOOL_TEXTBOOK,HISTORY
+THE_SUN_ALSO_RISES|TheSunAlsoRises|BOTH,CLASSIC_FICTION,CLASSIC
+THE_SUNDOWN_SHERIFF|TheSundownSheriff|SOFTCOVER,WESTERN
+THE_SUPERMODEL_MANUAL|TheSupermodelManual|SOFTCOVER,FASHION
+THE_SUPREME_COURT|TheSupremeCourt|BOTH,LEGAL,POLITICS
+THE_TALE_OF_PETER_RABBIT|TheTaleofPeterRabbit|BOTH,CLASSIC_FICTION,CLASSIC,CHILDS
+THE_TAMPERED_WITNESS|TheTamperedWitness|BOTH,THRILLER
+THE_TARFIMMEL_CHRONICLES|TheTarfimmelChronicles|SOFTCOVER,SCIFI
+THE_TEETH_OF_THE_DEAD|TheTeethoftheDead|BOTH,FANTASY
+THE_THING_IN_THE_VENT|TheThingintheVent|BOTH,SCIFI
+THE_THOMPSONS_FAMILY_ANNUAL_92_IN_3D|TheThompsonsFamilyAnnual92In3D|SOFTCOVER,TEENS,CHILDS
+THE_THURSDOID_COMPENDIUM|TheThursdoidCompendium|BOTH
+THE_TIME_MACHINE|TheTimeMachine|BOTH,CLASSIC_FICTION,CLASSIC,SCIFI
+THE_TRIAL|TheTrial|BOTH,CLASSIC_FICTION,CLASSIC
+THE_TRUTH_ABOUT_THE_CDC|TheTruthAboutTheCDC|SOFTCOVER,CONSPIRACY,QUACKERY
+THE_TURBULENT_SIXTIES|TheTurbulentSixties|BOTH,HISTORY
+THE_TURN_OF_THE_SCREW|TheTurnoftheScrew|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+THE_UNIVERSE|TheUniverse|BOTH,PHOTO_SPECIAL
+THE_VIROLOGIST_AND_DISEASE|TheVirologistandDisease|BOTH,MEDICAL
+THE_VISION_OF_TUNDALE|TheVisionofTundale|BOTH,CLASSIC_FICTION,CLASSIC
+THE_VOICE_OF_REASON|TheVoiceofReason|SOFTCOVER,HASS,POLITICS
+THE_WALLET_OF_LORENE_HILTON|TheWalletofLoreneHilton|BOTH,GENERAL_FICTION
+THE_WAR_OF_THE_WORLDS|TheWaroftheWorlds|SOFTCOVER,CLASSIC_FICTION,CLASSIC,SCIFI
+THE_WASTE_LAND|TheWasteLand|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+THE_WAVES|TheWaves|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+THE_WEALTH_OF_NATIONS|TheWealthofNations|HARDCOVER,CLASSIC
+THE_WIND_IN_THE_WILLOWS|TheWindintheWillows|SOFTCOVER,CLASSIC_FICTION,CLASSIC,CHILDS
+THE_WONDER_OF_PRAYER|TheWonderofPrayer|SOFTCOVER,RELIGION
+THE_WORKERS_GUIDE_TO_COMPUTERS|TheWorkersGuidetoComputers|HARDCOVER,BUSINESS
+THE_WORST_DISASTERS_OF_ALL_TIME|TheWorstDisastersofAllTime|SOFTCOVER,ADVENTURE_NON_FICTION
+THEIR_LOSS_YOUR_PROFIT_INSIDE_ACCOUNTING_TRICKS|TheirLossYourProfitInsideAccountingTricks|SOFTCOVER,BUSINESS
+THINKING_AWAY_SEVERE_ILLNESS|ThinkingAwaySevereIllness|BOTH,NEW_AGE
+THINKING_SMALL_LIVING_BIG|ThinkingSmallLivingBig|SOFTCOVER,SELF_HELP
+THOUGHTS_OF_THE_DEAR_LEADER|ThoughtsoftheDearLeader|BOTH,FANTASY
+THREE_S_A_CROWD|ThreesaCrowd|SOFTCOVER,SEXY
+THROW_LIKE_THE_PROS|ThrowLikethePros|SOFTCOVER,SPORTS
+THROWING_OUT_THE_TOWEL|ThrowingOuttheTowel|BOTH,SPORTS
+TIMBERGAP_MANOR|TimbergapManor|BOTH,GENERAL_FICTION
+TIME_FOR_HUGS|TimeforHugs|SOFTCOVER,CHILDS
+TIRED_OF_TROUBLE|TiredofTrouble|BOTH,GENERAL_FICTION
+TO_THE_LIGHTHOUSE|TotheLighthouse|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+TOMBS_OF_THE_HUNTED|TombsoftheHunted|SOFTCOVER
+TOO_OLD_TO_BE_SORRY|TooOldtobeSorry|SOFTCOVER,SPORTS
+TORT_LAW|TortLaw|HARDCOVER,LEGAL
+TORUS_CHRONICLES_1_GLITCHED_HORIZONS|TorusChronicles1GlitchedHorizons|SOFTCOVER,SCIFI
+TORUS_CHRONICLES_2_ORIGINS_FROM_THE_RIFTE|TorusChronicles2OriginsFromtheRifte|SOFTCOVER,SCIFI
+TORUS_CHRONICLES_3_CALCULATED_NATURE|TorusChronicles3CalculatedNature|SOFTCOVER,SCIFI
+TORUS_CHRONICLES_4_FATE_OF_THE_SIMULATION|TorusChronicles4FateoftheSimulation|SOFTCOVER,SCIFI
+TORUS_CHRONICLES_5_THE_GLICHAN_RACE_VICTORIOUS|TorusChronicles5TheGlichanRaceVictorious|SOFTCOVER,SCIFI
+TOSCA|Tosca|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+TOUR_DE_ME|TourdeMe|BOTH,SPORTS
+TRADING_HER_IN_FOR_A_YOUNGER_MODEL|TradingHerInForaYoungerModel|SOFTCOVER,SEXY,RELATIONSHIP
+TRANSFORMING_ECONOMIES|TransformingEconomies|HARDCOVER,BUSINESS
+TRAPPED_IN_THE_ICE|TrappedintheIce|BOTH,ADVENTURE_NON_FICTION
+TREASURE_ISLAND|TreasureIsland|HARDCOVER,CLASSIC_FICTION,CLASSIC
+TRIMBLE_STEELSKIN|TrimbleSteelskin|SOFTCOVER,FANTASY
+TRISTAN_AND_ISOLDE|TristanandIsolde|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+TRONTON_THE_FIRST_ANDROID|TrontonTheFirstAndroid|BOTH,SCIFI
+TROUBLE_AT_THE_BRAIN_FACTORY|TroubleattheBrainFactory|SOFTCOVER,SCIFI
+TRUE_FORTEAN_TALES|TrueForteanTales|SOFTCOVER,CONSPIRACY,NEW_AGE
+TRUE_TALES_FROM_KENTUCKYS_PRISONS|TrueTalesFromKentuckysPrisons|SOFTCOVER,TRUE_CRIME
+TURING_BLETCHLEYS_GENIUS|TuringBletchleysGenius|BOTH,BIOGRAPHY,SCIENCE,HISTORY,MILITARY
+TURN_ONE_DOLLAR_INTO_ONE_MILLION|TurnOneDollarIntoOneMillion|HARDCOVER,BUSINESS
+TURN_YOUR_HIGH_IQ_INTO_BIG_BUCKS|TurnYourHighIQIntoBigBucks|SOFTCOVER,BUSINESS
+TVS_HOTTEST_CARPENTERS|TVsHottestCarpenters|SOFTCOVER,SEXY
+TWENTY_FOUR_EXPERIMENTS_TO_TRY_AT_HOME|24ExperimentstoTryatHome|HARDCOVER,CHILDS
+TWENTY_FOUR_TRUTHS_A_SECOND|TwentyFourTruthsaSecond|BOTH,CINEMA
+TWENTY_THIRTY_RETURN_FROM_THE_MOON|2030ReturnFromtheMoon|BOTH,SCIFI
+TWENTY_THOUSAND_LEAGUES_UNDER_THE_SEAS|20000LeaguesUndertheSeas|SOFTCOVER,CLASSIC_FICTION,CLASSIC,SCIFI
+TWENTY_TWENTY_THREE_INTERGALACTIC_VOYAGE|2023IntergalacticVoyage|BOTH,SCIFI
+TWICE_A_NIGHT|TwiceaNight|SOFTCOVER,SEXY
+TWIN_COFFINS|TwinCoffins|SOFTCOVER,ROMANCE,HORROR
+TWIST|Twist|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+UFOS_A_PSYCHIC_CONNECTION|UFOsAPsychicConnection|SOFTCOVER,CONSPIRACY,NEW_AGE
+ULTIMATE_SPORTS_EQUIPMENT_GUIDE|UltimateSportsEquipmentGuide|SOFTCOVER,SPORTS
+ULYSSES|Ulysses|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+UNDER_THE_HELMET|UndertheHelmet|BOTH,SPORTS
+UNDER_THE_RUG|UndertheRug|BOTH,GENERAL_FICTION
+UNDER_THE_SURFACE|UndertheSurface|SOFTCOVER,SCIFI
+UNDERSTANDING_THE_OZONE_LAYER|UnderstandingtheOzoneLayer|SOFTCOVER,SCIENCE
+UP_THE_AVENUE|UptheAvenue|BOTH,GENERAL_FICTION
+UPTURNED_BATHTUB|UpturnedBathtub|SOFTCOVER,GENERAL_FICTION
+VANITY_FAIR|VanityFair|BOTH,CLASSIC_FICTION,CLASSIC
+VERSAILLES_73_THE_NIGHT_THAT_CHANGED_FASHION|Versailles73TheNightthatChangedFashion|SOFTCOVER,FASHION
+VINSEG_THE_ANGEL_SLAYER|VinsegtheAngelSlayer|BOTH,FANTASY
+WALDEN|Walden|BOTH,CLASSIC_FICTION,CLASSIC
+WALKING_THROUGH_AMERICA|WalkingThroughAmerica|SOFTCOVER,NATURE
+WANTED_FOR_QUESTIONING|WantedforQuestioning|BOTH,CRIME_FICTION
+WAR_AND_DIPLOMACY|WarandDiplomacy|SOFTCOVER,POLITICS
+WAR_AND_PEACE|WarandPeace|BOTH,CLASSIC_FICTION,CLASSIC
+WAR_FRONT|WarFront|SOFTCOVER,THRILLER
+WAR_IN_THE_WEST|WarintheWest|HARDCOVER,HISTORY,MILITARY,MILITARY_HISTORY
+WAR_ON_THE_GRIDIRON|WarontheGridiron|SOFTCOVER,SPORTS
+WAR_THE_NECESSARY_EVIL|WarTheNecessaryEvil|SOFTCOVER,MILITARY
+WASHINGTON_FROM_THE_INSIDE|WashingtonFromtheInside|SOFTCOVER,POLITICS
+WATCHING_THE_STARS|WatchingtheStars|SOFTCOVER,SCHOOL_TEXTBOOK,SCIENCE
+WE_RE_MADE_FROM_THE_MILKY_WAY|WereMadeFromtheMilkyWay|SOFTCOVER,SCIENCE
+WE_WILL_FIGHT_THEM_THE_LIFE_OF_CHURCHILL|WeWillFightThemTheLifeofChurchill|BOTH,BIOGRAPHY,HISTORY,MILITARY
+WEAR_YOUR_SAFETY_BELT|WearYourSafetyBelt|BOTH,SAD_NON_FICTION
+WEARING_THIN|WearingThin|BOTH,GENERAL_FICTION
+WHAT_A_RACKET|WhataRacket|SOFTCOVER,SPORTS
+WHAT_ABOUT_CIVIL_WRONGS|WhatAboutCivilWrongs|SOFTCOVER,HASS,POLITICS
+WHAT_HAPPENED_TO_ARTHUR_MICHAUD|WhatHappenedToArthurMichaud|SOFTCOVER,SAD_NON_FICTION,TRUE_CRIME
+WHAT_RAINBOWS_ARE_MADE_OF|WhatRainbowsAreMadeOf|HARDCOVER,SCHOOL_TEXTBOOK,CHILDS
+WHAT_SOUND_IS|WhatSoundIs|SOFTCOVER,SCIENCE
+WHAT_WE_DO|WhatWeDo|BOTH,GENERAL_FICTION
+WHAT_WOMEN_ACTUALLY_WANT|WhatWomenACTUALLYWant|SOFTCOVER,RELATIONSHIP
+WHATS_IN_THE_BEEF_THE_TRUTH_ABOUT_SPIFFOS|WhatsintheBeefTheTruthAboutSpiffos|SOFTCOVER,CONSPIRACY
+WHEN_WE_DEAD_AWAKEN|WhenWeDeadAwaken|BOTH,CLASSIC_FICTION,CLASSIC
+WHERE_DO_BABIES_COME_FROM|WhereDoBabiesComeFrom|HARDCOVER,SCHOOL_TEXTBOOK,CHILDS
+WHISKEY_AND_BULLETS|WhiskeyandBullets|SOFTCOVER,CRIME_FICTION
+WHISPER_ON_THE_BREEZE|WhisperontheBreeze|BOTH,GENERAL_FICTION
+WHITE_MAGIC_USES_AND_DANGERS|WhiteMagicUsesandDangers|SOFTCOVER,OCCULT
+WHO_STOLE_THE_COOKIES|WhoStoletheCookies|BOTH,CHILDS_PICTURE_SPECIAL
+WHY_CANT_TREES_TALK|WhyCantTreesTalk|HARDCOVER,CHILDS
+WHY_DID_GOD_LET_IT_HAPPEN|WhydidGodletithappen|BOTH,SAD_NON_FICTION,RELIGION
+WHY_DONT_THE_OCEANS_DRY_UP|WhyDontTheOceansDryUp|HARDCOVER,CHILDS
+WHY_I_OUGHTA|WhyIOughta|SOFTCOVER,HASS,POLITICS
+WHY_IM_RIGHT|WhyImRIGHT|SOFTCOVER,HASS,POLITICS
+WHY_IS_THE_SKY_SO_BIG|WhyistheSkySoBig|HARDCOVER,CHILDS
+WHY_SOME_LIVE_AND_SOME_DIED|WhySomeLiveandSomeDied|SOFTCOVER,ADVENTURE_NON_FICTION
+WIGS_AND_MORE|WigsAndMore|SOFTCOVER,CLASSIC_FICTION,PLAY,CLASSIC
+WINNIE_THE_POOH|WinniethePooh|SOFTCOVER,CLASSIC_FICTION,CLASSIC
+WITH_LOVE_AND_KISSES|WithLoveandKisses|BOTH,ROMANCE
+WOMAN_IN_THE_NINETEENTH_CENTURY|WomanintheNineteenthCentury|HARDCOVER,POLITICS,CLASSIC
+WOMEN_IN_ART|WomeninArt|SOFTCOVER,ART
+WORKER_HEALTH_MENTAL_AND_PHYSICAL|WorkerHealthMentalandPhysical|HARDCOVER,BUSINESS
+WORLD_CITIES|WorldCities|BOTH,PHOTO_SPECIAL
+WORLD_CUP_FEVER_A_PREVIEW_OF_USA_94|WorldCupFeverAPreviewofUSA94|HARDCOVER,SPORTS
+WORLD_LEADERS_ATLAS|WorldLeadersAtlas|BOTH,PHOTO_SPECIAL
+WORLDS_BEST_SOCCER_TEAMS|WorldsBestSoccerTeams|SOFTCOVER,SPORTS
+WORLDS_TIGHTEST_BEACHWARE|WorldsTightestBeachware|SOFTCOVER,SEXY
+WORLDS_UNLIKELIEST_PLANE_CRASHES|WorldsUnlikeliestPlaneCrashes|SOFTCOVER,ADVENTURE_NON_FICTION
+WORMHOLE|Wormhole|BOTH,SCIFI
+WUTHERING_HEIGHTS|WutheringHeights|BOTH,CLASSIC_FICTION,CLASSIC
+WWC_GREATEST_WRESTLERS_OF_ALL_TIME|WWCGreatestWrestlersofAllTime|HARDCOVER,SPORTS
+XB38_THE_FAILED_EXPERIMENT|XB38TheFailedExperiment|SOFTCOVER,SCIFI
+XTREME_SKATEBOARDING|XtremeSkateboarding|SOFTCOVER,SPORTS
+XYZS|XYZs|HARDCOVER,CHILDS
+YONTEL_THE_SWORDSMAN|YonteltheSwordsman|BOTH,FANTASY
+YORLX|YORLX|SOFTCOVER,SCIFI
+YOU_CAN_BE_NORMAL_AND_COOL|YouCanBeNormalandCool|SOFTCOVER,SELF_HELP
+YOUR_TELNET_HELPER|YourTelnetHelper|SOFTCOVER,COMPUTER
+Z_HURRICANES_WHAT_THEY_DONT_WANT_YOU_TO_KNOW|ZHurricanesWhatTheyDontWantYoutoKnow|BOTH,BASEBALL,SPORTS
+"#),
+    ("BookSubject", "BOOK_SUBJECT", "book_subject", false, r#"
+ADVENTURE_NON_FICTION|adventure_non_fiction
+ART|art
+BASEBALL|baseball
+BIBLE|bible
+BIOGRAPHY|biography
+BUSINESS|business
+CHILDS|childs
+CHILDS_PICTURE_SPECIAL|childs_picture_special
+CINEMA|cinema
+CLASSIC|classic
+CLASSIC_FICTION|classic_fiction
+CLASSIC_NONFICTION|classic_nonfiction
+COMPUTER|computer
+CONSPIRACY|conspiracy
+CRIME_FICTION|crime_fiction
+DIET|diet
+FANTASY|fantasy
+FARMING|farming
+FASHION|fashion
+GENERAL_FICTION|general_fiction
+GENERAL_REFERENCE|general_reference
+GOLF|golf
+HASS|hass
+HISTORY|history
+HORROR|horror
+LEGAL|legal
+MEDICAL|medical
+MILITARY|military
+MILITARY_HISTORY|military_history
+MUSIC|music
+NATURE|nature
+NEW_AGE|new_age
+OCCULT|occult
+PHILOSOPHY|philosophy
+PHOTO_SPECIAL|photo_special
+PLAY|play
+POLICING|policing
+POLITICS|politics
+QUACKERY|quackery
+QUIGLEY|quigley
+RELATIONSHIP|relationship
+RELIGION|religion
+ROMANCE|romance
+SAD_NON_FICTION|sad_non_fiction
+SCHOOL_TEXTBOOK|school_textbook
+SCIENCE|science
+SCIFI|scifi
+SELF_HELP|self_help
+SEXY|sexy
+SPORTS|sports
+TEENS|teens
+THRILLER|thriller
+TRAVEL|travel
+TRUE_CRIME|true_crime
+WESTERN|western
+"#),
+    ("Brochure", "BROCHURE", "brochure", true, r#"
+AIRPORT|Airport
+ART_GALLERY_OF_LOUISVILLE|ArtGalleryofLouisville
+CARDINAL_PLAZA|CardinalPlaza
+COALFIELD|Coalfield
+COLD_WAR_BUNKER|ColdWarBunker
+CROSS_ROADS_MALL|CrossRoadsMall
+DARKWALLOW_GUEST_HOUSE|DarkwallowGuestHouse
+DINER_IN_THE_WOODS|DinerInTheWoods
+FOSSOIL_FIELD|FossoilField
+GRAND_OHIO_MALL|GrandOhioMall
+HAVISHAM_SUITES|HavishamSuites
+IRVINGTON_SPEEDWAY|IrvingtonSpeedway
+LSU|LSU
+PONDVIEW|Pondview
+QUILL_MANOR|QuillManor
+SANATORIUM|Sanatorium
+SCARLET_OAK_DISTILLERY|ScarletOakDistillery
+SLEEP_EAZZZE_INN|SleepEazzzeInn
+SUNSTAR_MOTEL|SunstarMotel
+WELLINGTON_HEIGHTS_GOLF_CLUB|WellingtonHeightsGolfClub
+WEST_MAPLE_COUNTRY_CLUB|WestMapleCountryClub
+DELILAH|Delilah
+"#),
+    ("Business", "BUSINESS", "business", false, r#"
+MC_COY_LOGGING|McCoyLogging
+VALU_TECH|ValuTech
+EGENEREX|Egenerex
+UNITED_SHIPPING_LOGISTICS|UnitedShippingLogistics
+PERFICK_POTATO_CO|PerfickPotatoCo
+HERR_FLICK_KNIVES|HerrFlickKnives
+COBBER_METALS|CobberMetals
+BANSHEE_HOLLOWAY|BansheeHolloway
+BERING_COMPANY|BeringCompany
+YURI_DESIGN|YuriDesign
+NEWCASTLE_PAPERAND_INK|NewcastlePaperandInk
+BUSAN_TELECOMMUNICATIONS|BusanTelecommunications
+KITTEN_KNIVES|KittenKnives
+BUTTERFLY_MACHINERY|ButterflyMachinery
+WIRKLICHLANGESWORT_AG|WirklichlangeswortAG
+SANCHEZ_GOLDBERG|SanchezGoldberg
+BEANZ|Beanz
+BRUCEY_SOUPS|BruceySoups
+FELLOWS_INC|FellowsInc
+INVISIBLE_SLEDGEHAMMER_CORP|InvisibleSledgehammerCorp
+PANTHER_MOTORS|PantherMotors
+KILLIAN_FOODSTUFFS|KillianFoodstuffs
+GRENNADE_CHEMICALS|GrennadeChemicals
+REALLY_HARD_STEEL|ReallyHardSteel
+CHINESE_PETROLEUM|ChinesePetroleum
+BANKOF_KENTUCKY|BankofKentucky
+LOVEHEART_SHIPBUILDING|LoveheartShipbuilding
+DOUBLE_ENTRY_ACCOUNTING|DoubleEntryAccounting
+SWIFT_THOMPSON_AEROSPACE|SwiftThompsonAerospace
+FUN_XTREME_INC|FunXtremeInc
+IMEKAGI|Imekagi
+WOLFRAM_WAFFEN|WolframWaffen
+FOSSOIL|Fossoil
+SPIFFO_CORP|SpiffoCorp
+GIGA_MART|GigaMart
+KIRRUS_INC|KirrusInc
+FRANKLIN_MOTORS|FranklinMotors
+GLOBAL_COMPUTER_SOLUTIONS|GlobalComputerSolutions
+PARASOL_INC|ParasolInc
+TISCONSTRUCTION|TISConstruction
+PREMIUM_TECHNOLOGIES|PremiumTechnologies
+MMM_INC|MmmInc
+ALGOL_ELECTRONICS|AlgolElectronics
+FIBROIL|Fibroil
+SEAHORSE_COFFEE_CORP|SeahorseCoffeeCorp
+HAWTHORN_OIL|HawthornOil
+POP_CO|PopCo
+CHRYSALIS|Chrysalis
+NIKODA|Nikoda
+VALU_INSURANCE|ValuInsurance
+ZIPPEE|Zippee
+PHARMAHUG|Pharmahug
+SPECIFIC_ELECTRIC|SpecificElectric
+HALLOWAY_FRAMER|HallowayFramer
+REDMOND_REDMOND|RedmondRedmond
+HAVISHAM_HOTELS|HavishamHotels
+AMERICAN_TIRE|AmericanTire
+AMERI_GLOBE_INC|AmeriGlobeInc
+MASS_GENFAC_CO|MassGenfacCo
+FINNEGAN_GROUP|FinneganGroup
+PALM_TRAVEL|PalmTravel
+GENERAL_BROADCAST_CORPORATION|GeneralBroadcastCorporation
+SCITT_WILKER_FIREARMS|ScittWilkerFirearms
+"#),
+    ("Catalogue", "CATALOGUE", "catalogue", false, r#"
+AA_RON_HUNTING_SUPPLIES|AARonHuntingSupplies
+AMERICAN_TIRE|AmericanTire
+AMERICAN_VACATIONS|AmericanVacations
+ART_GALLERY_OF_LOUISVILLE_ARTWORKS|ArtGalleryofLouisvilleArtworks
+BARG_N_CLOTHES|BargNClothes
+BETTER_FURNISHINGS|BetterFurnishings
+BICYCLES_93|Bicycles93
+BLOCKO|Blocko
+BRAC_BRICK_FACTORY|BracBrickFactory
+BUTTERFLY_MACHINERY|ButterflyMachinery
+CALLYS_GIFTS|CallysGifts
+CROSSROADS_MALL|CrossroadsMall
+CRYSTALS_CHARMS|CrystalsCharms
+DASH_MOTORS|DashMotors
+DOLLIE_1993|Dollie1993
+FAMOUS_ARTWORKS|FamousArtworks
+FASHIONA_BELLE|FashionaBelle
+FRANKLIN_MOTORS|FranklinMotors
+GUNS_AMMO|GunsAmmo
+HIT_VIDS|HitVids
+HOMEWARD_REAL_ESTATE|HomewardRealEstate
+HUGO_PLUSH|HugoPlush
+INKR_ALLEY|InkrAlley
+KENTUCKY_REAL_ESTATE_GUIDE|KentuckyRealEstateGuide
+KIRRUS_COMPUTERS|KirrusComputers
+KIRRUS_SOFTWARE|KirrusSoftware
+KNOX_KITCHENS|KnoxKitchens
+LOUISVILLE_BOAT_CLUB|LouisvilleBoatClub
+LOUISVILLE_BRUISER|LouisvilleBruiser
+LOUISVILLE_STATE_UNIVERSITY|LouisvilleStateUniversity
+LUTHEX_WATCHES|LuthexWatches
+MOTORBIKES_AND_MORE|MotorbikesandMore
+NOLANS_USED_CARS|NolansUsedCars
+OLYMPIA_DEPARTMENT_STORE|OlympiaDepartmentStore
+PALM_TRAVEL|PalmTravel
+PANTHER_MOTORS|PantherMotors
+PAWS|Paws
+PET_SHELTER|PetShelter
+PLANE_SAILING|PlaneSailing
+SCENIC_MILE_CAR_DEALERSHIP|ScenicMileCarDealership
+SEAT_YOURSELF_FURNITURE|SeatYourselfFurniture
+SHEBA_JEWELLERS|ShebaJewellers
+SHOED_FOR_THE_STARS|ShoedFortheStars
+SIGHTS_OF_KENTUCKY|SightsofKentucky
+TEEN_IDLEZ|TeenIdlez
+THE_GRAND_OHIO_MALL|TheGrandOhioMall
+THE_MODERATORS|TheModerators
+THE_TOP_HANGER|TheTopHanger
+TIGHT_END_SWIMWEAR|TightEndSwimwear
+TIME_4_SPORT|Time4Sport
+TOYZ|Toyz
+TTRPG|TTRPG
+WLW_MOTORS|WLWMotors
+WOOL_WEAR|WoolWear
+WORLDWIDE_VACATIONS|WorldwideVacations
+ZACS_HARDWARE|ZacsHardware
+"#),
+    ("CharacterProfession", "CHARACTER_PROFESSION", "character_profession", true, r#"
+BURGLAR
+BURGER_FLIPPER
+CARPENTER
+CHEF
+CONSTRUCTION_WORKER
+DOCTOR
+ELECTRICIAN
+ENGINEER
+FARMER
+FIRE_OFFICER
+FISHERMAN
+FITNESS_INSTRUCTOR
+LUMBERJACK
+MECHANICS
+METALWORKER
+NURSE
+PARK_RANGER
+POLICE_OFFICER
+RANCHER
+REPAIRMAN
+SECURITY_GUARD
+SMITHER
+TAILOR
+UNEMPLOYED
+VETERAN
+"#),
+    ("CharacterTrait", "CHARACTER_TRAIT", "character_trait", true, r#"
+ADRENALINE_JUNKIE
+AGORAPHOBIC
+ALL_THUMBS
+ARTISAN
+ASTHMATIC
+ATHLETIC
+AXEMAN
+BASEBALL_PLAYER
+BLACKSMITH
+BLACKSMITH2
+BRAVE
+BRAWLER
+BURGLAR
+CLAUSTROPHOBIC
+CLUMSY
+CONSPICUOUS
+COOK
+COOK2
+COWARDLY
+CRAFTY
+DEAF
+DESENSITIZED
+DEXTROUS
+DISORGANIZED
+EAGLE_EYED
+EMACIATED
+FAST_HEALER
+FAST_LEARNER
+FAST_READER
+FEEBLE
+FIRST_AID
+FISHING
+FIT
+GARDENER
+GRACEFUL
+GYMNAST
+HANDY
+HARD_OF_HEARING
+HEARTY_APPETITE
+HEMOPHOBIC
+HERBALIST
+HERBALIST_PROF
+HIKER
+HIGH_THIRST
+HUNTER
+ILLITERATE
+INCONSPICUOUS
+INVENTIVE
+INVENTIVE_PROF
+IRON_GUT
+INSOMNIAC
+JOGGER
+KEEN_HEARING
+LIGHT_EATER
+LOW_THIRST
+MARKSMAN
+MASON
+MECHANICS
+MECHANICS2
+NEEDS_LESS_SLEEP
+NEEDS_MORE_SLEEP
+NIGHT_OWL
+NIGHT_VISION
+NUTRITIONIST
+NUTRITIONIST2
+OBESE
+ORGANIZED
+OUTDOORSMAN
+OUT_OF_SHAPE
+OVERWEIGHT
+PACIFIST
+PRONE_TO_ILLNESS
+RESILIENT
+SCOUT
+SHORT_SIGHTED
+SLOW_HEALER
+SLOW_LEARNER
+SLOW_READER
+SMOKER
+SPEED_DEMON
+STOUT
+STRONG
+SUNDAY_DRIVER
+TAILOR
+TARGET_SHOOTER
+THICK_SKINNED
+THIN_SKINNED
+TINKERER
+UNDERWEIGHT
+UNFIT
+VERY_UNDERWEIGHT
+WEAK
+WEAK_STOMACH
+WEIGHT_GAIN
+WEIGHT_LOSS
+WHITTLER
+WILDERNESS_KNOWLEDGE
+"#),
+    ("ComicBook", "COMIC_BOOK", "comic_book", false, r#"
+HUNDRED_BILLION_BC|100BillionBC|201,true
+ABSOLUTE_HOOEY|AbsoluteHooey|237,false
+ATOM_LIZARD_AWAKES|AtomLizardAwakes|3,false
+ATOM_LIZARD_AWAKES_AGAIN|AtomLizardAwakesAgain|6,false
+ATOM_LIZARD_DESTROYS_CITIES|AtomLizardDestroysCities|9,false
+ATOM_LIZARD_FAR_FUTURE_STORIES|AtomLizardFarFutureStories|12,true
+ATOM_LIZARD_THE_DRAGON_KING_MEDIEVAL_MAYHEM|AtomLizardTheDragonKingMedievalMayhem|12,true
+ATOMMAN_MINIATURE_MAYHEM|AtommanMiniatureMayhem|269,true
+BLASTFORCE|BlastForce|169,false
+BLASTFORCE_UNLEASHED|BlastForceUnleashed|59,true
+BLINDMANS_BLUFF|BlindmansBluff|53,false
+BLOODY_AXEOF_KARNTHE_SLAYER|BloodyAxeofKarntheSlayer|132,true
+BRAT_PENS_HOUSEOF_IDEAS|BratPensHouseofIdeas|513,false
+BRAVELY_INTO_PERIL|BravelyIntoPeril|174,false
+BRICKLAYER|Bricklayer|187,false
+BRIDEOF_THE_CACTUS|BrideOfTheCactus|13,false
+BRUISER|Bruiser|216,false
+BRUISERS|Bruisers|32,true
+CACTUS_ETERNAL|CactusETERNAL|0,false
+CAPTAIN_WOOF_CANINE_PILOT|CaptainWoofCaninePilot|362,true
+CHILDDETECTIVE_TALES|ChildDetectiveTales|317,false
+CHUCKLE|Chuckle|534,true
+COMMANDO_RAID|CommandoRaid|212,false
+CORPSEBOUND|Corpsebound|57,true
+CRIMESOFTHE_CENTURY|CrimesoftheCentury|100,false
+CRYPTOF_INSANITY|CryptofInsanity|135,false
+CURSE_RYDER|CurseRyder|116,true
+DAMSELS_DANGERS|DamselsDangers|72,true
+DANGER_HORSE|DangerHorse|11,true
+DARKDRIVETHE_SORCERER_CAR|DarkdrivetheSorcererCar|120,false
+DEATHOFTHE_NIGHTPORTER|DeathoftheNightporter|0,false
+DENSE_ALLOY|DenseAlloy|257,true
+DINO_TRAPPER|DinoTrapper|193,false
+DINO_TRAPPER_VSATOM_LIZARD|DinoTrapperVSAtomLizard|3,true
+DR_APE_JR_GANG_EXPLORES_SPACE|DrApeJrGangExploresSpace|35,false
+DR_APE_SCIENCE_VIGILANTE|DrApeScienceVigilante|358,false
+DR_APE_BATTLES_ATOM_LIZARD|DrApeBattlesAtomLizard|2,false
+DR_WEREWOLF|DrWerewolf|146,false
+DR_WEREWOLF_DR_APE_TECHNOLOGY_HOSPITAL_SHOWDOWN|DrWerewolfDrApeTechnologyHospitalShowdown|0,true
+DR_WEREWOLF_FULL_MOON|DrWerewolfFullMoon|0,true
+DR_WEREWOLF_RETURNS|DrWerewolfReturns|26,true
+DRACULA_HUNTERS|DraculaHunters|42,true
+DRACULA_HUNTERS_AGAINST_ATOM_LIZARD|DraculaHuntersAgainstAtomLizard|0,true
+DRACULA_HUNTERSVS_QUEEN_VAMPIRE|DraculaHuntersvsQueenVampire|2,false
+DRAKE_STEELE_ESCAPE_FROM_DRACULA|DrakeSteeleEscapeFromDracula|3,false
+DRAKE_STEELE_ESCAPE_FROM_THE_DRACULA_HUNTERS|DrakeSteeleEscapeFromTheDraculaHunters|2,false
+DRAKE_STEELE_VAMPIRE_DETECTIVE|DrakeSteeleVampireDetective|168,true
+ENCOUNTER_CRITICAL|EncounterCritical|17,false
+ESCAPE_FROM_PERIL|EscapeFromPeril|5,false
+FALLOFTHE_STEELMAN|FalloftheSteelman|0,false
+FANTASIES_OF_POWER|FantasiesOfPower|5,false
+FARRAGO|Farrago|127,true
+FASTER_THAN_LIGHTSPEED|FasterThanLightspeed|37,true
+FORBIDDEN_EXPERIMENTS|ForbiddenExperiments|157,false
+FRANKEN_LAD|FrankenLad|53,false
+FRANKEN_LAD_FRANKEN_MUTT|FrankenLadFrankenMutt|11,true
+FREEDOM_ENFORCERS|FreedomEnforcers|53,true
+FROM_OUTOFTHE_SHRIEKING_MORTUARY|FromOutoftheShriekingMortuary|382,false
+FURIOUS_FIVEAND_SCORPMAN|FuriousFiveandScorpman|50,true
+FURIOUS_FIVE_MELTDOWN|FuriousFiveMeltdown|6,false
+FUTURELORDS|Futurelords|23,true
+GAMMA_RADIATION_CHILD|GammaRadiationChild|173,false
+GHOST_KIDS|GhostKids|428,false
+GLADIATOR_ADVENTURES|GladiatorAdventures|195,false
+GORE_RIDE|GoreRide|32,true
+GORILLA_TRUCKER|GorillaTrucker|201,true
+GORILLA_TRUCKERS|GorillaTruckers|84,true
+GREASY_BIKER_STORIES|GreasyBikerStories|315,true
+GREEN_HAWK|GreenHawk|294,true
+GROSS_OUT|GrossOut|86,true
+HE_FRANKENSTEIN|HeFrankenstein|26,false
+HEAVY_WATER|HeavyWater|278,true
+HISAYOSAN_DEATHIS_LIFE|HisayosanDeathisLife|58,false
+HISTORY_UNBELIEVED|HistoryUnbelieved|284,true
+HOLY_WITCH|HolyWitch|135,true
+HORSESHOECRAB|Horseshoecrab|17,true
+HUMANMAN|Humanman|78,false
+HUMANMAN_MEETS_HUMANWOMAN|HumanmanMeetsHumanwoman|5,true
+HUMANWOMAN|Humanwoman|315,false
+ICEBLAZE|Iceblaze|65,true
+ICKY_TALES|IckyTales|216,false
+IMBROGLIO|Imbroglio|61,true
+JACKIE_JAYE_TRUTHSEEKER|JackieJayeTruthseeker|3,false
+JOHN_SPIRAL_NUCLEAR_KERFUFFLE|JohnSpiralNuclearKerfuffle|3,false
+JOHN_SPIRAL_SPYAT_LARGE|JohnSpiralSpyatLarge|158,true
+JOHN_SPIRAL_TORPEDO_TUBE_TALES|JohnSpiralTorpedoTubeTales|3,false
+JUNGLE_ADVENTURE|JungleAdventure|236,false
+KAZUSA|Kazusa|32,false
+KENTUCKY_MUTANTS|KentuckyMutants|56,true
+KING_REDWOOD|KingRedwood|144,false
+KING_REDWOODVS_ATOM_LIZARD|KingRedwoodvsAtomLizard|0,false
+KIT_SEQUOIAS_TWO_FISTS|KitSequoiasTwoFists|184,false
+KIT_SEQUOIAS_MEETS_KING_REDWOOD|KitSequoiasMeetsKingRedwood|4,true
+KARNTHE_DEFEATER|KarntheDefeater|267,true
+KARN_RELENTLESS|KarnRelentless|53,false
+KARN_THE_SAVAGE_SORCERER_SLAYING_SPECIAL|KarnTheSavageSorcererSlayingSpecial|6,false
+KARNVS_MERLIN|KarnvsMerlin|0,false
+LASSO_LADY|LassoLady|350,true
+LASSO_LADYAND_NIGHTPORTER|LassoLadyandNightporter|121,true
+LASSO_LADYAND_STEELMAN|LassoLadyandSteelman|133,true
+LASSO_LADYVS_CTHULHU|LassoLadyvsCthulhu|0,false
+LASSO_LADY_FIGHTTOTHE_DEATH|LassoLadyFighttotheDeath|12,false
+MAIDEN_CANADA|MaidenCanada|235,true
+MAYOR_ACADEMY|MayorAcademy|92,true
+METAL_SPEAR_QUEST|MetalSpearQuest|108,true
+MONSTER_PRESIDENTS|MonsterPresidents|7,true
+MILLIPEDE_KID|MillipedeKid|345,false
+NEEDLEFACE|Needleface|41,true
+NIGHTPORTER_2020|Nightporter2020|6,false
+NIGHTPORTER_JR|NightporterJr|16,true
+NIGHTPORTERVS_STEELMAN|NightportervsSteelman|3,false
+NIGHTPORTER_YEAR_ZERO|NightporterYearZero|6,false
+NINJA_ATTACK|NinjaAttack|87,true
+OILY_REVENGER|OilyRevenger|131,true
+OMEGA_DEPARTMENT_HAUNTED_HARGRAVE|OmegaDepartmentHauntedHargrave|3,false
+OMEGA_DEPARTMENT_MYSTERIOUS_MANTELL|OmegaDepartmentMysteriousMantell|3,false
+PEACEDRIVERS|Peacedrivers|25,true
+THE_PINCUSHION|ThePincushion|213,false
+PTIME_HUNTER|PTimeHunter|33,true
+PLASMA_TEAM|PlasmaTeam|16,false
+PLASMA_WOMAN|PlasmaWoman|139,true
+PLUTO_MAN|PlutoMan|86,false
+PROFESSOR_IDIOT|ProfessorIdiot|384,false
+PROFESSOR_IDIOT_BUNGLES_AGAIN|ProfessorIdiotBunglesAgain|8,true
+PUTRID|PUTRID|65,true
+QUEEN_THUNORAOF_LEMURIA|QueenThunoraofLemuria|99,true
+QUEEN_VAMPIRE|QueenVampire|167,false
+REANIMATED_GREEN_BERETS|ReanimatedGreenBerets|18,true
+RETURNOFTHE_NIGHTPORTER|ReturnoftheNightporter|3,false
+REVENGEOFTHE_STOCKBROKER|RevengeoftheStockbroker|0,false
+RIKOTO|Rikoto|0,false
+RIPSCORPMAN|RIPScorpman|6,false
+ROBOBATTLES|Robobattles|38,true
+ROBOT_UNIT|RobotUnit|217,true
+SANTAS_SECRET_ADVENTURES|SantasSecretAdventures|75,false
+SAUCER_SORCERY|SaucerSorcery|0,false
+SCORPMANAND_BLINDMAN|ScorpmanandBlindman|8,false
+SCORPMANANDTHE_ZPEOPLE|ScorpmanandtheZPeople|23,true
+SCORPMAN_DANGERVILLE|ScorpmanDangerville|6,false
+SCORPMAN_THE_DEATHOF_DEE_DERRY|ScorpmanTheDeathofDeeDerry|3,false
+SHE_FRANKENSTEIN|SheFrankenstein|301,true
+SHE_FRANKENSTEIN_SHE_NEANDERTHAL_TEAM_UP|SheFrankensteinSheNeanderthalTeamUp|0,false
+SHIKOKU_MONOGATARI|ShikokuMonogatari|11,false
+SHOGGOTHS_ATTACK|ShoggothsAttack|0,false
+SHOGGOTHS_ATTACK_THE_FINAL_WAR|ShoggothsAttackTheFinalWar|6,true
+SHOGGOTHS_ATTACK_THE_SHOGGOTH_WAR|ShoggothsAttackTheShoggothWar|3,false
+SHONEN|Shonen|153,false
+SHOOTING_IRONS|ShootingIrons|138,false
+SIDEKICK_ADVENTURES|SidekickAdventures|85,false
+SIDEKICK_AVENGERS|SidekickAvengers|12,false
+SIDEKICK_CEMETERY|SidekickCemetery|0,false
+SOLAR_CALCULATOR|SolarCalculator|46,true
+SOLDIERMAN|Soldierman|350,true
+SPACE_WARLOCK|SpaceWarlock|139,true
+STAR_AVENGERS|StarAvengers|0,false
+STEELGRANNY_STORIES|SteelgrannyStories|50,false
+STEELLADY|Steellady|200,true
+STEELLADY_GOESTO_MARS|SteelladyGoestoMars|20,false
+STEELMAN_RETURNS|SteelmanReturns|12,false
+STEELMANVS_SCORPMANVS_THE_NIGHTPORTER|SteelmanvsScorpmanvsTheNightporter|3,false
+STEELMANVS_THE_NIGHTPORTER|SteelmanvsTheNightporter|3,false
+STEELMAN_FORGEDIN_FIRE|SteelmanForgedinFire|0,false
+STEELMAN_THE_IMPOSSIBLE_SUN|SteelmanTheImpossibleSun|12,false
+STEELWEDDING|Steelwedding|3,false
+STIPULATORVS_TERMINATRIX|StipulatorvsTerminatrix|3,false
+SWORDS_FIREBALLS|SwordsFireballs|83,true
+THE_SWORDFIGHTING_NURSE|TheSwordfightingNurse|54,false
+TALESOF_MISFORTUNE|TalesofMisfortune|184,false
+TALESOF_THE_JEWEL_THRONE|TalesofTheJewelThrone|4,false
+TANKTAUR|Tanktaur|25,true
+TECHNOLOGY_HOSPITAL|TechnologyHospital|109,false
+TEEN_STEELMAN|TeenSteelman|82,true
+TEEN_SURGEONS|TeenSurgeons|158,false
+TERMINATRIX_VSATOM_LIZARD|TerminatrixVSAtomLizard|0,false
+THE_BEE_PEOPLE|TheBeePeople|0,false
+THE_CACTUS|TheCactus|174,false
+THE_CERES_INVASION|TheCeresInvasion|8,false
+THE_CRYPTOF_PAIN|TheCryptofPain|294,false
+THE_CURTAIN|TheCurtain|32,true
+THE_CRIMEFIGHTING_DOGS|TheCrimefightingDogs|175,false
+THE_DARKEST_NIGHTPORTER|TheDarkestNightporter|0,false
+THE_FLUMMOXER|TheFlummoxer|53,true
+THE_FOREMAN|TheForeman|165,false
+THE_FURIOUS_FIVE|TheFuriousFive|184,true
+THE_GHOST_BRAWLERS|TheGhostBrawlers|71,true
+THE_HYENA|TheHyena|46,true
+THE_IMPOSSIBLE_STEELMAN|TheImpossibleSteelman|398,true
+THE_INCREDIBLE_SCORPMAN|TheIncredibleScorpman|206,true
+THE_LEOPARD_TOOTHY_TALES|TheLeopardToothyTales|165,true
+THE_MAGIC_HOODIE|TheMagicHoodie|0,false
+THE_MODERATORS|TheModerators|165,true
+THE_MODERATORS_BEYONDTHE_ICE_PALACE|TheModeratorsBeyondtheIcePalace|3,false
+THE_MODERATORS_OLDWORLDS_NEW_WORLD|TheModeratorsOldworldsNewWorld|12,false
+THE_NEW_RISQUE_ADVENTURESOF_MERLIN|TheNewRisqueAdventuresofMerlin|21,false
+THE_NEW_SCORPMAN|TheNewScorpman|15,false
+THE_OMEGA_DEPARTMENT_ARCHIVE|TheOmegaDepartmentArchive|78,true
+THE_SCAVENGER|TheScavenger|150,true
+THE_SEVEN_SUNS|TheSevenSuns|77,false
+THE_SHORTCHANGER|TheShortchanger|37,true
+THE_SPITFIGHTIN_DAMES|TheSpitfightinDames|184,true
+THE_STIPULATOR|TheStipulator|130,true
+THE_STOCKBROKER_DEAD_CAT_BOUNCE|TheStockbrokerDeadCatBounce|3,false
+THE_STOCKBROKER_NEW_INVESTMENTS|TheStockbrokerNewInvestments|12,false
+THE_TERMINATRIX|TheTerminatrix|83,true
+THE_CHURL|TheChurl|30,false
+THE_THOMPSONS_HERBS_NEW_CAR|TheThompsonsHerbsNewCar|0,false
+THE_THOMPSONS_LESTER_GETS_IN_TROUBLE|TheThompsonsLesterGetsInTrouble|0,false
+THE_THOMPSONS_MARIE_THE_TRAIN_DRIVER|TheThompsonsMarieTheTrainDriver|0,false
+THE_UNCOUTH_SQUAD|TheUncouthSquad|40,true
+THE_WARLOCKHAMMER_OF_TANGLEWOOD|TheWarlockhammerOfTanglewood|33,false
+THRILLING_DINOSAUR_STORIES|ThrillingDinosaurStories|204,false
+THUNORATHE_SHE_NEANDERTHAL|ThunoratheSheNeanderthal|267,false
+TODDLER_POLICE|ToddlerPolice|38,true
+TOILET_HUMOR|ToiletHumor|214,true
+TRUE_HAUNTINGS|TrueHauntings|157,true
+TRUE_MERCENARY|TrueMercenary|193,true
+TRUE_NINJA_HISTORY|TrueNinjaHistory|45,false
+ZPEOPLE|Zpeople|216,true
+ZPEOPLE_ATTHE_NORTH_POLE|ZpeopleAttheNorthPole|6,false
+ZPEOPLE_OUTOF_TIME|ZpeopleOutofTime|6,false
+ZPEOPLE_THE_LEOPARD|ZpeopleTheLeopard|3,false
+ZOINKS|Zoinks|315,true
+ZOINKS_AFTER_HOURS_UNABASHED|ZoinksAfterHoursUnabashed|0,false
+UMLAUT|UMLAUT|138,true
+"#),
+    ("Doodle", "DOODLE", "doodle", false, r#"
+A_BATTLE|aBattle
+A_CARTOON|aCartoon
+A_CARTOON_CHARACTER|aCartoonCharacter
+A_COUPLE|aCouple
+A_CUTE_ANIMAL|aCuteAnimal
+A_DEAD_STICK_FIGURE|aDeadStickFigure
+A_FACE|aFace
+A_FAMOUS_PERSON|aFamousPerson
+A_FUNNY_SCENE|aFunnyScene
+A_GARDEN|aGarden
+A_HANDSOME_MAN|aHandsomeMan
+A_HOUSE|aHouse
+A_LANDMARK|aLandmark
+A_LOGO|aLogo
+A_MAN|aMan
+A_MANS_FACE|aMan'sFace
+A_MONSTER|aMonster
+A_MOVIE_CHARACTER|aMovieCharacter
+A_NATURE_SCENE|aNatureScene
+A_PATTERN|aPattern
+A_PERSON|aPerson
+A_PET|aPet
+A_RELIGIOUS_SCENE|aReligiousScene
+A_SPACE_SCENE|aSpaceScene
+A_STICK_FIGURE|aStickFigure
+A_SURREAL_SCENE|aSurrealScene
+A_VIOLENT_SCENE|aViolentScene
+A_WEIRD_FACE|aWeirdFace
+A_WILD_ANIMAL|aWildAnimal
+A_WOMAN|aWoman
+A_WOMANS_FACE|aWoman'sFace
+AN_ALIEN|anAlien
+AN_ANGRY_MAN|anAngryMan
+AN_ANGRY_PERSON|anAngryPerson
+AN_ANGRY_WOMAN|anAngryWoman
+AN_ATTRACTIVE_LADY|anAttractiveLady
+AN_EXOTIC_ANIMAL|anExoticAnimal
+BUILDINGS|Buildings
+CLOUDS|Clouds
+DEAD_STICK_FIGURES|DeadStickFigures
+FLOWERS|Flowers
+FOOD|Food
+FUNNY_CHARACTERS|FunnyCharacters
+HEARTS|Hearts
+NOTHING_MUCH|NothingMuch
+NUMBERS|Numbers
+RANDOM_LINES|RandomLines
+RANDOM_SHAPES|RandomShapes
+SHAPES|Shapes
+SOMETHING_CRUDE|SomethingCrude
+SQUIGGLY_LINES|SquigglyLines
+STICK_FIGURES|StickFigures
+STICK_FIGURES_FIGHTING|StickFiguresFighting
+SYMBOLS|Symbols
+TEXT|Text
+WEIRD_FACES|WeirdFaces
+"#),
+    ("DoodleKids", "DOODLE_KIDS", "doodle_kids", false, r#"
+A_CARTOON_CHARACTER|aCartoonCharacter
+A_FAMILY_IN_A_CAR|aFamilyinaCar
+A_FAMILY_IN_A_GARDEN|aFamilyinaGarden
+A_FAMILY_ON_THE_BEACH|aFamilyontheBeach
+A_FOREST|aForest
+A_FRIENDLY_ALIEN|aFriendlyAlien
+A_FRIENDLY_CREATURE|aFriendlyCreature
+A_GARDEN|aGarden
+A_HOUSE_WITH_A_FAMILY|aHousewithaFamily
+A_KITTEN|aKitten
+A_MAP|aMap
+A_NICE_DAY|aNiceDay
+A_NICE_TEACHER|aNiceTeacher
+A_PATTERN|aPattern
+A_PUPPY|aPuppy
+A_RAINBOW|aRainbow
+A_SCARY_ALIEN|aScaryAlien
+A_SCARY_MONSTER|aScaryMonster
+A_SMILING_FAMILY|aSmilingFamily
+A_SMILING_SUN|aSmilingSun
+A_STICK_FIGURE|aStickFigure
+A_TREE|aTree
+AN_ANGRY_TEACHER|anAngryTeacher
+AN_ODDLY_COLORED_SCENE|anOddlyColoredScene
+AN_ODDLY_PROPORTIONED_PERSON|anOddlyProportionedPerson
+BUTTERFLIES|Butterflies
+CHILDREN_PLAYING|ChildrenPlaying
+CHRISTMAS|Christmas
+DOODLE_OF_MAGICAL_WOODLAND|DoodleofMagicalWoodland
+DOODLE_OF_SPIFFO|DoodleofSpiffo
+FIREWORKS|Fireworks
+FLOWERS|Flowers
+GRANDPARENTS|Grandparents
+HEARTS|Hearts
+INSECTS|Insects
+PARENTS|Parents
+PEOPLE_CRYING|PeopleCrying
+PEOPLE_SMILING|PeopleSmiling
+PEOPLE_WALKING|PeopleWalking
+RANDOM_COLORS|RandomColors
+RANDOM_CRAYON_LINES|RandomCrayonLines
+RANDOM_LINES|RandomLines
+RANDOM_MARKER_LINES|RandomMarkerLines
+SOMEONE_CRYING|SomeoneCrying
+SOMETHING_INDISCERNIBLE|SomethingIndiscernible
+SQUIGGLY_LINES|SquigglyLines
+STICK_FIGURES|StickFigures
+"#),
+    ("Flier", "FLIER", "flier", true, r#"
+A1_HAY|A1Hay
+AMZ_STEEL|AMZSteel
+ALS_AUTO_SHOP|AlsAutoShop
+AMERICAN_TIRE|AmericanTire
+BEEF_CHUNK|BeefChunk
+BENS_CABIN|BensCabin
+BRANDENBURG_FD|BrandenburgFD
+BROOKS_LIBRARY|BrooksLibrary
+BROTT_AUCTION|BrottAuction
+CABIN_FOR_RENT_DIXIE|CabinforRentDixie
+CAR_FIXATION|CarFixation
+CAT_ON_A_HOT_TIN_GRILL|CatonaHotTinGrill
+CIRCUITAL_HEALING|CircuitalHealing
+DRAG_RACING_TRACK|DragRacingTrack
+DU_CASE_APARTMENTS|DuCaseApartments
+EP_TOOLS_LV|EPToolsLV
+EKRON_COLLEGE|EkronCollege
+ELVEE_ARENA|ElveeArena
+FALLAS_LAKE_CHURCH|FallasLakeChurch
+FARMERS_MARKET|FarmersMarket
+FARMING_AND_RURAL_SUPPLY_DOE_VALLEY|FarmingAndRuralSupplyDoeValley
+FASHION_A_BELLE|FashionaBelle
+FIVE_ALARM_CHILI|FiveAlarmChili
+FOSSOIL_1|Fossoil1
+FOSSOIL_2|Fossoil2
+FOSSOIL_3|Fossoil3
+FOSSOIL_4|Fossoil4
+FOSSOIL_5|Fossoil5
+FOSSOIL_6|Fossoil6
+FOSSOIL_7|Fossoil7
+FOSSOIL_8|Fossoil8
+FOURTH_OF_JULY_CELEBRATION_DIXIE_MOBILE_PARK|FourthofJulyCelebrationDixieMobilePark
+GNOME_SWEET_GNOME|GnomeSweetGnome
+GOLDEN_SUNSET|GoldenSunset
+GREENES_JOB_AD_EKRON|GreenesJobAdEkron
+GUNS_UNLIMITED_ECHO_CREEK|GunsUnlimitedEchoCreek
+HIGH_STREET_APARTMENTS|HighStreetApartments
+HIT_VIDS_JOB_AD_MARCH_RIDGE|HitVidsJobAdMarchRidge
+HOBBS_AND_PERKINS_HARDWARE|HobbsandPerkinsHardware
+HOUSE_FOR_SALE_787|HouseforSale787
+HOUSE_FOR_SALE_799|HouseforSale799
+HOUSE_FOR_SALE_818|HouseforSale818
+HOUSE_FOR_SALE_845|HouseforSale845
+HOUSE_FOR_SALE_851|HouseforSale851
+HOUSE_FOR_SALE_855|HouseforSale855
+HOUSE_FOR_SALE_860|HouseforSale860
+HOUSE_FOR_SALE_867|HouseforSale867
+HOUSE_FOR_SALE_895|HouseforSale895
+HOUSE_FOR_SALE_903|HouseforSale903
+HOUSE_FOR_SALE_907|HouseforSale907
+HOUSE_FOR_SALE_912|HouseforSale912
+HOUSE_FOR_SALE_919|HouseforSale919
+HOUSE_FOR_SALE_922|HouseforSale922
+HOUSE_FOR_SALE_929|HouseforSale929
+HOUSE_FOR_SALE_930|HouseforSale930
+HOUSE_FOR_SALE_934|HouseforSale934
+HOUSE_FOR_SALE_943|HouseforSale943
+IRVINGTON_GUN_CLUB|IrvingtonGunClub
+KNOX_BANK_JOB_AD_ROSEWOOD|KnoxBankJobAdRosewood
+KNOX_GUN_OWNERS_CLUB_GET_TOGETHER|KnoxGunOwnersClubGetTogether
+KNOX_PACK_KITCHENS|KnoxPackKitchens
+LVFD|LVFD
+LVPD_HQ|LVPDHQ
+LEAFHILL_HEIGHTS|LeafhillHeights
+LECTROMAX_MANUFACTURING_JOB_AD|LectromaxManufacturingJobAd
+LENNYS_CAR_REPAIR|LennysCarRepair
+LOUISVILLE_BRUISER|LouisvilleBruiser
+LOVE_DUET|LoveDuet
+LOWRY_COURT|LowryCourt
+MAD_DANS_DEN|MadDansDen
+MAIL_CARRIER_AD_EKRON|MailCarrierAdEkron
+MARCH_RIDGE_SCHOOL_JOB_AD|MarchRidgeSchoolJobAd
+MCCOY_LOGGING_CORP|McCoyLoggingCorp
+MEADSHIRE_ESTATES|MeadshireEstate
+MULDRAUGH_BAKE_SALE|MuldraughBakeSale
+MULDRAUGH_PD|MuldraughPD
+MUSIC_FEST_93|MusicFest93
+NAILS_AND_NUTS|NailsAndNuts
+NOLANS_USED_CARS|NolansUsedCars
+OLD_CGE_CORP_BUILDING|OldCGECorpBuilding
+ONYX_DRIVE_IN_THEATER|OnyxDriveinTheater
+OVO_FARMS|OvoFarms
+PILEO_CREPE_JOB_AD_CROSS_ROADS_MALL|PileoCrepeJobAdCrossRoadsMall
+PIZZA_WHIRLED_JOB_AD_ROSEWOOD|PizzaWhirledJobAdRosewood
+PREMISES_FOR_LEASE_863|PremisesforLease863
+PREMISES_WITH_APARTMENTS_FOR_LEASE_LISTING_NO_891|PremiseswithApartmentsforLeaselistingno891
+READY_PREP|ReadyPrep
+RED_OAK_APARTMENTS|RedOakApartments
+RIVERSIDE_INDEPENDENCE_DAY_PARTY_ALL_WELCOME|RiversideIndependenceDayPartyAllWelcome
+RIVERSIDE_PD|RiversidePD
+ROSEWOOD_FD|RosewoodFD
+ROXYS_ROLLER_RINK|RoxysRollerRink
+RUSTY_RIFLE|RustyRifle
+SAMMIES|Sammies
+SPIFFOS_HIRING_DIXIE|SpiffosHiringDixie
+SPIFFOS_HIRING_LOUISVILLE|SpiffosHiringLouisville
+SPIFFOS_HIRING_WEST_POINT|SpiffosHiringWestPoint
+STUART_AND_LOG_SCRAPYARD|StuartandLogScrapyard
+SUNSET_PINES_FUNERAL_HOME|SunsetPinesFuneralHome
+SURE_FITNESS_BOXING_CLUB|SureFitnessBoxingClub
+TACO_DEL_PANCHO|TacodelPancho
+THE_SEA_SHANTY|TheSeaShanty
+THE_WIZARDS_KEEP|TheWizardsKeep
+TWIGGYS|Twiggys
+U_STORE_IT_LOUISVILLE|UStoreItLouisville
+U_STORE_IT_MULDRAUGH|UStoreItMuldraugh
+U_STORE_IT_RIVERSIDE|UStoreItRiverside
+UPSCALE_MOBILITY|UpscaleMobility
+WPDIY|WPDIY
+WP_TOWN_HALL|WPTownHall
+YOUR_LOCAL_SHELTER_BRANDENBURG|YourLocalShelterBrandenburg
+"#),
+    ("Letter", "LETTER", "genericMail", false, r#"
+ACCEPTANCE_LETTER|AcceptanceLetter
+APPLICATION_LETTER|ApplicationLetter
+BANK_LETTER|BankLetter
+BILL|Bill
+BUSINESS_LETTER|BusinessLetter
+CHARITY_LETTER|CharityLetter
+CHILDS_LETTER|ChildsLetter
+CONDOLENCE_LETTER|CondolenceLetter
+EMPLOYMENT_LETTER|EmploymentLetter
+FRIENDLY_LETTER|FriendlyLetter
+GOVERNMENT_LETTER|GovernmentLetter
+INVITATION_LETTER|InvitationLetter
+LEGAL_LETTER|LegalLetter
+LETTER|Letter
+OFFICIAL_LETTER|OfficialLetter
+OVERDUE_BILL|OverdueBill
+REJECTION_LETTER|RejectionLetter
+RESIGNATION_LETTER|ResignationLetter
+ROMANTIC_LETTER|RomanticLetter
+RUDE_LETTER|RudeLetter
+SAD_LETTER|SadLetter
+SCAM_LETTER|ScamLetter
+THANK_YOU_LETTER|ThankYouLetter
+THREATENING_LETTER|ThreateningLetter
+"#),
+    ("Locket", "LOCKET", "locket", false, r#"
+A_BABY|aBaby
+A_BIRTHDAY_PARTY|aBirthdayParty
+A_BOY|aBoy
+A_CHILD|aChild
+A_COUPLE|aCouple
+A_DECEASED_LOVED_ONE|aDeceasedLovedOne
+A_FAMILY|aFamily
+A_FAMILY_WITH_A_BABY|aFamilywithaBaby
+A_FAMILY_WITH_A_PET|aFamilywithaPet
+A_FAMILY_WITH_CHILDREN|aFamilywithChildren
+A_FAMOUS_PERSON|aFamousPerson
+A_FATHER_AND_CHILDREN|aFatherandChildren
+A_FATHER_AND_DAUGHTER|aFatherandDaughter
+A_FATHER_AND_SON|aFatherandSon
+A_GIRL|aGirl
+A_HAPPY_FAMILY|aHappyFamily
+A_LARGE_FAMILY|aLargeFamily
+A_LOVED_ONE|aLovedOne
+A_MAN_WITH_A_BABY|aManwithaBaby
+A_MARRIED_COUPLE|aMarriedCouple
+A_MOTHER_AND_CHILDREN|aMotherandChildren
+A_MOTHER_AND_SON|aMotherandSon
+A_PET|aPet
+A_RELIGIOUS_FIGURE|aReligiousFigure
+A_SMILING_COUPLE|aSmilingCouple
+A_SMILING_MAN|aSmilingMan
+A_SMILING_WOMAN|aSmilingWoman
+A_SOLDIER|aSoldier
+A_WEDDING|aWedding
+A_WOMAN_WITH_A_BABY|aWomanwithaBaby
+A_YOUNG_COUPLE|aYoungCouple
+A_YOUNG_MAN|aYoungMan
+A_YOUNG_WOMAN|aYoungWoman
+AN_OLD_COUPLE|anOldCouple
+AN_OLD_MAN|anOldMan
+AN_OLD_WOMAN|anOldWoman
+CHILDREN|Children
+CHILDREN_AND_A_BABY|ChildrenandaBaby
+CHILDREN_AND_BABIES|ChildrenandBabies
+GRANDPARENTS_AND_GRANDCHILDREN|GrandparentsandGrandchildren
+PARENTS_WITH_A_DAUGHTER|ParentswithaDaughter
+PARENTS_WITH_A_SON|ParentswithaSon
+PARENTS_WITH_TEENAGERS|ParentswithTeenagers
+PARENTS_WITH_YOUNG_CHILDREN|ParentswithYoungChildren
+SOMETHING_TOO_FADED_TO_MAKE_OUT|SomethingTooFadedtoMakeOut
+"#),
+    ("ItemBodyLocation", "ITEM_BODY_LOCATION", "item_body_location", true, r#"
+AMMO_STRAP
+ANKLE_HOLSTER
+BACK
+BANDAGE
+BATH_ROBE
+BELLY_BUTTON
+BELT
+BELT_EXTRA
+BODY_COSTUME
+BOILERSUIT
+CALF_LEFT
+CALF_LEFT_TEXTURE
+CALF_RIGHT
+CALF_RIGHT_TEXTURE
+CODPIECE
+CUIRASS
+DRESS
+EARS
+EAR_TOP
+ELBOW_LEFT
+ELBOW_RIGHT
+EYES
+FANNY_PACK_BACK
+FANNY_PACK_FRONT
+FORE_ARM_LEFT
+FORE_ARM_RIGHT
+FULL_HAT
+FULL_ROBE
+FULL_SUIT
+FULL_SUIT_HEAD
+FULL_SUIT_HEAD_SCBA
+FULL_TOP
+GAITER_LEFT
+GAITER_RIGHT
+GORGET
+HANDS
+HANDS_LEFT
+HANDS_RIGHT
+HAT
+JACKET
+JACKET_BULKY
+JACKET_DOWN
+JACKET_HAT
+JACKET_HAT_BULKY
+JACKET_SUIT
+JERSEY
+KNEE_LEFT
+KNEE_RIGHT
+LEFT_MIDDLE_FINGER
+LEFT_RING_FINGER
+LEFT_ARM
+LEFT_EYE
+LEFT_WRIST
+LEGS1
+LEGS5
+LONG_DRESS
+LONG_SKIRT
+MAKE_UP_EYES
+MAKE_UP_EYES_SHADOW
+MAKE_UP_FULL_FACE
+MAKE_UP_LIPS
+MASK
+MASK_EYES
+MASK_FULL
+NECK
+NECK_TEXTURE
+NECKLACE
+NECKLACE_LONG
+NOSE
+PANTS
+PANTS_SKINNY
+PANTS_EXTRA
+RIGHT_MIDDLE_FINGER
+RIGHT_RING_FINGER
+RIGHT_ARM
+RIGHT_EYE
+RIGHT_WRIST
+SATCHEL
+SCARF
+SCBA
+SCBANOTANK
+SHIRT
+SHOES
+SHORT_PANTS
+SHORT_SLEEVE_SHIRT
+SHORTS_SHORT
+SHOULDER_HOLSTER
+SHOULDERPAD_LEFT
+SHOULDERPAD_RIGHT
+SKIRT
+SOCKS
+SPORT_SHOULDERPAD
+SPORT_SHOULDERPAD_ON_TOP
+SWEATER
+SWEATER_HAT
+TAIL
+TANK_TOP
+THIGH_LEFT
+THIGH_RIGHT
+TORSO1LEGS1
+TORSO1
+TORSO_EXTRA
+TORSO_EXTRA_VEST
+TORSO_EXTRA_VEST_BULLET
+TSHIRT
+UNDERWEAR
+UNDERWEAR_BOTTOM
+UNDERWEAR_EXTRA1
+UNDERWEAR_EXTRA2
+UNDERWEAR_TOP
+VEST_TEXTURE
+WEBBING
+WOUND
+ZED_DMG
+"#),
+    ("ItemTag", "ITEM_TAG", "item_tag", true, r#"
+AEROSOL
+ALCOHOLIC_BEVERAGE
+ALREADY_BROKEN
+ALREADY_COOKED
+ALUMINUM
+ALWAYS_HAS_STUFF
+AMETHYST_JEWELLERY
+AMMO
+AMMO_CASE
+ANIMAL_BONE
+ANIMAL_BRAIN
+ANIMAL_CORPSE
+ANIMAL_HEAD
+ANIMAL_SKULL
+APPLY_OWNER_NAME
+AWKWARD_GLOVES
+AWL
+BAGS_FILL_EXCEPTION
+BAKING_FAT
+BALL_PEEN_HAMMER
+BARE_HANDS
+BAR_STOCK
+BAR_STOCK_HALF
+BAR_STOCK_QUARTER
+BINDING
+BIRD_SKULL
+BLADE
+BLOCK
+BLOWER_FAN
+BLOW_TORCH
+BLUE_PEN
+BOLT_CUTTERS
+BOOSTS_FLU_RECOVERY
+BOTTLE_OPENER
+BOWL
+BRAIN_TAN
+BRAKE
+BREAK_FIBER
+BREAK_ON_SMITHING
+BREAK_WHEN_WET
+BROKEN_GLASS
+BUCKET
+BUCKLE
+BUILDING_KEY
+BURLAP_BAG
+BUTCHER_ANIMAL
+BUTTON
+CAMERA
+CANT_COMPOST
+CAN_BE_DIVIDED_IN_BOWLS
+CAN_BE_DYED
+CAN_BE_WASHED
+CAN_EAT
+CAN_OPENER
+CARPENTRY_CHISEL
+CARVE_LONG_STICK
+CAR_BATTERY
+CAR_KEY
+CHARCOAL
+CHEESE
+CHEWING_TOBACCO
+CHOP_TREE
+CHUNK
+CLAY_TOOL
+CLEAN_STAINS
+CLEAR_ASHES
+CLUB_HAMMER
+COFFEE_MAKER
+COMFREY
+COMMON_MALLOW
+COMPASS
+COMPOST
+CONCRETE
+CONSUMABLE
+CONSUME_ON_READ
+COOKABLE
+COOKABLE_MICROWAVE
+COPPER_ORE
+COPPER_SOURCE
+CORKSCREW
+CROWBAR
+CRUDE
+CRUDE_BLADE
+CRUDE_CHISEL
+CRUDE_SAW
+CRUDE_TONGS
+CUT_HEAD_SACK
+CUT_PLANT
+D00
+D10
+D12
+D20
+D4
+D6
+D8
+DESTRUCTIBLE
+DIAMOND_JEWELLERY
+DIAMOND_SCRAP
+DICE
+DICE_2D6
+DIGITAL
+DIG_GRAVE
+DIG_PLOW
+DIG_WORMS
+DOG_TAG
+DONT_INHERIT_CONDITION
+DO_HAIRDO
+DRIED_FOOD
+DRILL_METAL
+DRILL_WOOD
+DRILL_WOOD_POOR
+DUFFEL_BAG
+DULL_KNIFE
+EGG
+EMERALD_JEWELLERY
+EMPTY_CAN
+EPOXY
+EQUIPPABLE
+ERASER
+FAKE_SPEAR
+FAKE_WEAPON
+FANCY_BOOK
+FARMING_LOOT
+FAST_DRAW
+FAST_READ
+FEATHER
+FERTILIZER
+FIBERGLASS_TAPE
+FILE
+FIREARM
+FIREARM_LOOT
+FISHING_HOOK
+FISHING_LINE
+FISHING_NET
+FISHING_ROD
+FISHING_SPEAR
+FISH_MEAT
+FITS_KEY_RING
+FITS_TOASTER
+FITS_WALLET
+FITS_CLOTHING_RACK
+FLASHLIGHT
+FLASHLIGHT_PILLAR
+FLESHING_TOOL
+FLINT_PIECE
+FLOUR
+FORGE_CRUDE_BLADE
+FORK
+FULL_BLADE
+FUNNEL
+GARBAGE_BAG
+GASMASK_FILTER
+GAS_MASK
+RESPIRATOR
+RESPIRATOR_NO_FILTER
+GAS_MASK_NO_FILTER
+GENERATOR
+GIVES_LONG_STICK
+GLASS
+GLASS_BOTTLE
+GLASS_BOTTLE_SMALL
+GLUE
+GOLD_SCRAP
+GOOD_FROZEN
+GRATER
+GREEN_PEN
+GRILLED
+HAMMER
+HAMMER_STONE
+HANDGUARD
+HAND_SCYTHE
+HARDCOVER
+HARMONICA
+HAS_METAL
+HAS_TOOL_HEAD
+HAZMAT_SUIT
+HEADING_TOOL
+HELD_ITEM_MASK_BAG
+HELD_ITEM_MASK_BUCKET
+HELD_ITEM_MASK_TORCH
+HELD_ITEM_BLOCKS_SHOVE
+HEAVY_ITEM
+HEAVY_THREAD
+HERBAL_TEA
+HIDE_COOKED
+HIDE_HUNGER_CHANGE
+HIDE_REMAINING
+HIDE_UNCOOKED
+HOLD_COMPOST
+HOLD_DIRT
+HOLLOW_BOOK
+IDCARD
+IGNORE_ZOMBIE_DENSITY
+IMPROVISED_GAS_MASK
+INFERIOR_BINDING
+INGOT
+IRON_MATERIAL
+IRON_ORE
+IRON_SOURCE
+IS_ATOMIC
+IS_COMPOSTABLE
+IS_CUTTING
+IS_DISGUISE
+IS_FIRE_FUEL
+IS_FIRE_FUEL_SINGLE_USE
+IS_FIRE_TINDER
+IS_LOWER_DISGUISE
+IS_MEMENTO
+IS_SEED
+IS_UPPER_DISGUISE
+JAR
+KEY_RING
+KILL_ANIMAL
+KNAPPING_TOOL
+KNITTING_NEEDLES
+LARGE_ANIMAL_BONE
+LARGE_BLADE
+LARGE_SACK
+LEATHER_CRUDE_LARGE
+LEATHER_CRUDE_MEDIUM
+LEATHER_CRUDE_SMALL
+LEATHER_CRUDE_TANNED_LARGE
+LEATHER_CRUDE_TANNED_MEDIUM
+LEATHER_CRUDE_TANNED_SMALL
+LEATHER_CRUDE_WET_LARGE
+LEATHER_CRUDE_WET_MEDIUM
+LEATHER_CRUDE_WET_SMALL
+LEATHER_FULL_LARGE
+LEATHER_FULL_MEDIUM
+LEATHER_FULL_SMALL
+LEATHER_FUR_LARGE
+LEATHER_FUR_MEDIUM
+LEATHER_FUR_SMALL
+LEATHER_FUR_TANNED_LARGE
+LEATHER_FUR_TANNED_MEDIUM
+LEATHER_FUR_TANNED_SMALL
+LEATHER_FUR_WET_LARGE
+LEATHER_FUR_WET_MEDIUM
+LEATHER_FUR_WET_SMALL
+LESS_FULL
+LIGHTBAR
+LIGHTER
+LIGHTER_FLUID
+LIGHT_METAL_SNIPS
+LIGHT_WHEN_ATTACHED
+LIMESTONE
+LIT_LANTERN
+LOCK
+LOCK_ON_WRITE
+LOG
+LONG_JOHNS
+LONG_STICK
+LOW_ALCOHOL
+LUG_WRENCH
+MAGAZINE
+MAGNIFIER
+MAKE_WOOD_CHARCOAL_LARGE
+MAKE_WOOD_CHARCOAL_MEDIUM
+MAKE_WOOD_CHARCOAL_SMALL
+MALLET
+MASONS_CHISEL
+MASONS_TROWEL
+MEAT_CLEAVER
+MEGAPHONE
+METALWORKING_CHISEL
+METALWORKING_PLIERS
+METALWORKING_PUNCH
+METAL_BUCKET
+METAL_PIECE
+METAL_SAW
+MILK
+MINOR_INGREDIENT
+MISC_ELECTRONIC
+MIXING_UTENSIL
+MONOGRAM_OWNER_NAME
+MORE_WHEN_NO_ZOMBIES
+MORTAR_PESTLE
+MUFFLE_SNEEZE
+NEVER_EMPTY
+NEW
+NEWSPAPER
+NEWSPAPER_NEW
+NEWSPAPER_READ
+NORMAL_PILLOW
+NO_COOKING_XP
+NO_CRITICALS
+NO_DETECT
+NO_FENCE_STAB
+NO_MAINTENANCE_XP
+NO_POUR
+NO_RAGDOLL
+NO_ROPE
+OIL
+OMIT_EMPTY_FROM_NAME
+OPTICS
+OXYGEN_TANK
+PACKED
+PAINT
+PAINTBRUSH
+PASTA
+PEN
+PENCIL
+PETROL
+PICK_ARAMID_THREAD
+PICK_AXE
+PICTURE
+PICTUREBOOK
+PIERCED_BLOCK
+PIERCED_CHUNK
+PIERCED_INGOT
+PILLOW
+PIPE_WRENCH
+PISTOL_MAGAZINE
+PIZZA_CUTTER
+PIZZA_SAUCE
+PLANTAIN
+PLASTER_TROWEL
+PLASTER_BUCKET
+PLIERS
+PRY_BAR
+PRESERVED_FOOD
+PUPPERS
+PURIFY_WATER
+QUARTER_BAR_STOCK
+RAILROAD_SPIKE_PULLER
+RAZOR
+RAG_FILTER
+RED_PEN
+REFILLABLE_LIGHTER
+REGIONAL
+RELOAD_FAST_BULLETS
+RELOAD_FAST_MAGAZINES
+RELOAD_FAST_SHELLS
+REMOVE_BARRICADE
+REMOVE_BULLET
+REMOVE_GLASS
+REMOVE_STUMP
+REPAIRABLE_SAWBLADE
+REPAIR_WITH_EPOXY
+REPAIR_WITH_GLUE
+REPAIR_WITH_TAPE
+REPLACE_PRIMARY
+RESPIRATOR_FILTER
+REUSABLE_BANDAGE
+RICE_RECIPE
+RIFLE_MAGAZINE
+RIP_CLOTHIG_COTTON
+RIP_CLOTHING_COTON
+RIP_CLOTHING_COTTON
+RIP_CLOTHING_DENIM
+RIP_CLOTHING_LEATHER
+ROLLING_PAPER
+ROLLING_PIN
+ROPE
+RUBY_JEWELLERY
+SALT
+SAPPHIRE_JEWELLERY
+SAW
+SAW_BLADE
+SCBA
+SCBANO_TANK
+SCISSORS
+SCRAP_ALUMINUM
+SCRAP_ALUMINUM_LARGE
+SCRAP_AS_BELT
+SCRAP_LARGE_COPPER
+SCRAP_LARGE_STEEL
+SCRAP_SMALL_COPPER
+SCREWDRIVER
+SCYTHE
+SEALED_BEVERAGE_CAN
+SEWING_NEEDLE
+SHARPENABLE
+SHARP_KNIFE
+SHEAR
+SHEET
+SHEET_METAL_SNIPS
+SHOTGUN_SHELL
+SHOW_CONDITION
+SHOW_POISON
+SILVER_SCRAP
+SIMPLE_WEAPON_BINDING
+SIPHON_GAS
+SLEDGEHAMMER
+SMALLER_GOLD_SCRAP
+SMALLER_SILVER_SCRAP
+SMALLEST_GOLD_SCRAP
+SMALLEST_SILVER_SCRAP
+SMALL_ANIMAL_BONE
+SMALL_FILES
+SMALL_GOLD_SCRAP
+SMALL_PUNCH
+SMALL_SAW
+SMALL_SHEET_METAL
+SMALL_SILVER_SCRAP
+SMELTABLE_IRON_LARGE
+SMELTABLE_IRON_MEDIUM
+SMELTABLE_IRON_MEDIUM_PLUS
+SMELTABLE_IRON_SMALL
+SMELTABLE_STEEL_LARGE
+SMELTABLE_STEEL_MEDIUM
+SMELTABLE_STEEL_MEDIUM_PLUS
+SMELTABLE_STEEL_SMALL
+SMITHING_HAMMER
+SMOKABLE
+SOFTCOVER
+SPAWN_COOKED
+SPAWN_FULL_UNLESS_LAUNDRY
+SPEAR_HEAD
+SPIKED
+SPIKED_BEHIND
+SPOON
+SPRAYER
+START_FIRE
+STEEL_MATERIAL
+STONE
+STONE_MAUL
+SUGAR
+TAKE_DIRT
+TAKE_DUNG
+TAPE
+TENT_BED
+TENT_PEG
+THERMAL
+THIMBLE
+THREAD
+TINY_GOLD_SCRAP
+TINY_SILVER_SCRAP
+TIN_CAN
+TOASTABLE
+TOBACCO
+TOILET_BRUSH
+TONGS
+TOOL_HEAD
+TVREMOTE
+TWEEZERS
+TWINE
+TWO_DIAMOND_JEWELLERY
+TWO_EMERALD_JEWELLERY
+TWO_RUBY_JEWELLERY
+TWO_SAPPHIRE_JEWELLERY
+UNCUT_FISH
+UNINTERESTING
+UNLIT_LANTERN
+USES_BATTERY
+USE_ALL
+USE_DISPLAY_NAME
+USE_WORLD_STATIC_MODEL
+VERMIN
+VINEGAR
+VISE_GRIPS
+WALLPAPER
+WALLPAPER_PASTE
+WEARABLE
+WELDING_MASK
+WET_BEVERAGE_INGREDIENT
+WHETSTONE
+WHISTLE
+WHOLE_TIRE
+WILD_GARLIC
+WIRE
+WOOD_HANDLE
+WRENCH
+WRITE
+"#),
+    ("ItemType", "ITEM_TYPE", "item_type", true, r#"
+ALARM_CLOCK
+ALARM_CLOCK_CLOTHING
+ANIMAL
+CLOTHING
+CONTAINER
+DRAINABLE
+FOOD
+KEY
+KEY_RING
+LITERATURE
+MAP
+MOVEABLE
+NORMAL
+RADIO
+WEAPON
+WEAPON_PART
+"#),
+    ("Job", "JOB", "job", false, r#"
+ACCOUNTANT|Accountant
+ACTOR|Actor
+ALARM_INSTALLER|AlarmInstaller
+ANIMAL_EXPERT|AnimalExpert
+ARCHITECT|Architect
+ARTIST|Artist
+BABYSITTER|Babysitter
+BARBER|Barber
+BODYGUARD|Bodyguard
+BUILDER|Builder
+BUSINESS_CARD_MAKER|BusinessCardMaker
+BUSINESS_CONSULTANT|BusinessConsultant
+BUSINESS_OWNER|BusinessOwner
+BUTCHER|Butcher
+CAR_SALESPERSON|CarSalesperson
+CARPENTER|Carpenter
+CLEANER|Cleaner
+CLOTHING_DESIGNER|ClothingDesigner
+CLOWN|Clown
+CODER|Coder
+COOK|Cook
+CULT_DEPROGRAMMER|CultDeprogrammer
+DANCER|Dancer
+DENTIST|Dentist
+DERMATOLOGIST|Dermatologist
+DIETICIAN|Dietician
+DIY|DIY
+DOCTOR|Doctor
+DRAFTER|Drafter
+DRIVER|Driver
+DRY_CLEANER|DryCleaner
+EFFICIENCY_EXPERT|EfficiencyExpert
+ELECTRICIAN|Electrician
+ENGINEER|Engineer
+ESCORT|Escort
+EXORCIST|Exorcist
+EXOTIC_DANCER|ExoticDancer
+EXTERMINATOR|Exterminator
+FACTORY_MANAGER|FactoryManager
+FENCER|Fencer
+FILM_TV_CREW|Film/TVCrew
+FINANCIAL_ADVISOR|FinancialAdvisor
+FITNESS_INSTRUCTOR|FitnessInstructor
+FLOORER|Floorer
+FORTUNE_TELLER|FortuneTeller
+FRAMER|Framer
+GARDENER|Gardener
+GENERAL_MANAGER|GeneralManager
+GRAPHIC_DESIGNER|GraphicDesigner
+HAIRDRESSER|Hairdresser
+HEAD_CHEF|HeadChef
+HISTORIAN|Historian
+HUMOROUS_FAKE_OCCUPATION_NAME|HumorousFakeOccupationName
+HUNTER|Hunter
+INSURANCE_AGENT|InsuranceAgent
+INTIMATE_DISEASE_SPECIALIST|IntimateDiseaseSpecialist
+IT_TECHNICIAN|ITTechnician
+JACK_OF_ALL_TRADES|JackofallTrades
+JOURNALIST|Journalist
+LABORER|Laborer
+LAWYER|Lawyer
+LECTURER|Lecturer
+LOCAL_HISTORY_EXPERT|LocalHistoryExpert
+LOCAL_POLITICIAN|LocalPolitician
+LOCKSMITH|Locksmith
+LOGGER|Logger
+LOGISTICS_EXPERT|LogisticsExpert
+MACHINE_OPERATOR|MachineOperator
+MAKEUP_ARTIST|MakeupArtist
+MASSEUSE|Masseuse
+MECHANIC|Mechanic
+METALWORKER|Metalworker
+MIDWIFE|Midwife
+NANNY|Nanny
+NURSE|Nurse
+OPTICIAN|Optician
+ORTHODONTIST|Orthodontist
+PAINTER|Painter
+PEDIATRICIAN|Pediatrician
+PERSONAL_TRAINER|PersonalTrainer
+PHARMACIST|Pharmacist
+PHOTOGRAPHER|Photographer
+PHYSIOTHERAPIST|Physiotherapist
+PILOT|Pilot
+PLUMBER|Plumber
+PRIVATE_INVESTIGATOR|PrivateInvestigator
+PRODUCER|Producer
+PSYCHIATRIST|Psychiatrist
+PSYCHIC|Psychic
+PUBLISHER|Publisher
+REAL_ESTATE_AGENT|RealEstateAgent
+REHAB|Rehab
+REPAIRMAN|Repairman
+SAILOR|Sailor
+SALESPERSON|Salesperson
+SCIENTIST|Scientist
+SCRAPYARD_WORKER|ScrapyardWorker
+SECRETARY|Secretary
+SECURITY_GUARD|SecurityGuard
+SINGER|Singer
+STOCK_MARKET_EXPERT|StockMarketExpert
+STONEMASON|Stonemason
+TAILOR|Tailor
+TAX_EXPERT|TaxExpert
+TAXI_DRIVER|TaxiDriver
+TEACHER|Teacher
+TECHNICIAN|Technician
+TOUR_GUIDE|TourGuide
+TRAVEL_AGENT|TravelAgent
+TUTOR|Tutor
+UNDERTAKER|Undertaker
+VETERINARIAN|Veterinarian
+WELDER|Welder
+WINDOW_FITTER|WindowFitter
+WRITER|Writer
+"#),
+    ("Magazine", "MAGAZINE", "magazine", false, r#"
+AIR_AND_SPACE_NEWS|AirandSpaceNews|1950,MILITARY
+ALT_F4|AltF4|1988,TECH
+AMERICAN_CYCLIST|AmericanCyclist|1892,SPORTS
+AMERICAN_HOBBIES|AmericanHobbies|1902,POPULAR,HOBBY
+AMERICAN_POET|AmericanPoet|1905
+ANDBORG|Andborg|1935,SCIENCE,TECH,HOBBY
+ART_AMERICA|ArtAmerica|1926,ART
+AU_NATUREL|AuNaturel|1904,OUTDOORS
+AUTOMOBILES_MONTHLY|AutomobilesMonthly|1927,CARS
+BACKROAD|Backroad|1922,OUTDOORS
+BASSLINE|Bassline|1954,MUSIC
+BEAUTY|Beauty|1967,FASHION
+BELIEF|Belief|1982
+BIG_BICEPS|BigBiceps|1984,HEALTH
+BLOCKO_MAGAZINE|BlockoMagazine|1987,CHILDS
+BLUESN_JAZZ|BluesnJazz|1922,MUSIC
+BOINK|Boink|1925,HUMOR
+BRASH|Brash|1978,FASHION
+BRIEF|Brief|1928
+CABIN_FEVER|CabinFever|1973,OUTDOORS
+CARD_GAMES|CardGames|1908,HOBBY
+CHARM|Charm|1961,FASHION
+CHECKMATE|Checkmate|1966,HOBBY
+CHRISTIANS_TOGETHER|ChristiansTogether|1870
+CIGARS_CAVIAR|CigarsCaviar|1921,RICH
+CLASSIC_BATTLES|ClassicBattles|1944,MILITARY
+CODE_WORLD|CodeWorld|1979,TECH
+COLLECTING|Collecting|1921,HOBBY
+COMPRESSED_BOOKS|CompressedBooks|1922,POPULAR
+CONGRESS_WATCHER|CongressWatcher|1972
+CUSTODIAL_OPERATOR|CustodialOperator|1992,POLICE
+DARK_TALES|DarkTales|1923,HORROR
+DIGITAL_ADVENTURE_POWER|DigitalAdventurePower|1983,TECH,TEENS,HOBBY
+DRAG_KINGS|DragKings|1978,CARS
+ECONOMY|Economy|1971,BUSINESS
+ELECTRON|Electron|1960,SCIENCE
+ELEGANT|Elegant|1954,POPULAR,FASHION
+ELEGANT_GIRL|ElegantGirl|1960,TEENS
+EVERYDAY_MOTORIST|EverydayMotorist|1949,CARS
+EXECUTIVE_LOUNGE|ExecutiveLounge|1957,RICH
+EXTINGUISH|Extinguish|1991
+FAMILY_CARING|FamilyCaring|1990
+FIGARY|Figary|1990,POPULAR,HUMOR
+FINE|Fine|1969
+FINE_WINE|FineWine|1989,RICH
+FIRE_SAFETY_NEWS|FireSafetyNews|1981,POLICE
+FLYING_SAUCER_JOURNAL|FlyingSaucerJournal|1947,HORROR
+FOOTBALL_FRENZY|FootballFrenzy|1983,SPORTS
+FORCES|Forces|1968
+FORE|Fore|1982,GOLF,RICH,SPORTS
+FOREVER_LIVING|ForeverLiving|1989,HEALTH
+FOUL_INTENTIONS|FowlIntentions|1958,OUTDOORS
+FREEWHEELIN|Freewheelin|1986,TEENS,SPORTS
+FUTURE_PALEONTOLOGY|FuturePaleontology|1987,CHILDS,SCIENCE
+GAME_Z|GameZ|1989,CHILDS,TECH,TEENS,HOBBY,GAMING
+GHOSTLY_HAUNTINGS|GhostlyHauntings|1991,HORROR
+GREENS|Greens|1987,GOLF,RICH,SPORTS
+GRUESOME_CRIME_SCENES|GruesomeCrimeScenes|1931,HORROR,CRIME
+HEY_SIR|HeySir|1990
+HIGH_FLYER|HighFlyer|1942,RICH
+HIKING_FOOTWEAR|HikingFootwear|1987,OUTDOORS
+HOLLYWOOD_NEWS|HollywoodNews|1962,CINEMA
+HOME_RUN|HomeRun|1955,SPORTS
+HOSPITAL_TECHNOLOGY|HospitalTechnology|1982
+HOUSEHOLD_FINANCES|HouseholdFinances|1986
+IMPROVE_YOUR_HOUSE|ImproveYourHouse|1980,POPULAR
+IN_FOCUS|InFocus|1971,ART
+INCREDIBLE_HEROES|IncredibleHeroes|1911,CHILDS,MILITARY
+INQUIRE|Inquire|1933,POPULAR
+JOKES_JOKES|JokesJokes|1967,HUMOR
+JUMP|Jump|1979,TEENS
+KENTUCKY_DRIVER|KentuckyDriver|1933,CARS
+KENTUCKY_HORSE_RACING|KentuckyHorseRacing|1899,SPORTS
+KENTUCKY_LIBERAL|KentuckyLiberal|1940
+KENTUCKY_OBSERVER|KentuckyObserver|1959,POPULAR
+KIMS_TANKS_AND_ARMOR_MONTHLY|KimsTanksandArmorMonthly|1956,MILITARY
+KIRRUS_COMPUTING|KirrusComputing|1990,TECH
+KOOL_KIDS|KoolKids|1989,CHILDS
+LABYRINTHS|Labyrinths|1991,HOBBY,GAMING
+LATEST_FORENSCIS|LatestForensics|1992,POLICE,CRIME
+LIFESTYLE|Lifestyle|1990,POPULAR
+LOUISVILLE_BUSINESS_REVIEW|LouisvilleBusinessReview|1919,BUSINESS
+LOUISVILLE_LAUGHTER|LouisvilleLaughter|1939,HUMOR
+MAJESTIC_BIG_GAME|MajesticBigGame|1923,OUTDOORS
+MALPRACTICE_INSURANCE_MONTHLY|MalpracticeInsuranceMonthly|1990,RICH
+MANS_HEALTH|MansHealth|1986,POPULAR,HEALTH
+MARKETS_MONTHLY|MarketsMonthly|1958,BUSINESS
+ME|Me|1989
+MERC|Merc|1984,MILITARY
+MODERN_DANCE|ModernDance|1990,ART
+MODERN_TRAINS|ModernTrains|1925
+MONSTROUS_TRUCKS|MonstrousTrucks|1975,CARS,TEENS
+MOSSY_ROCK|MossyRock|1967,POPULAR,MUSIC
+MOTORCYCLE_ENTHUSIAST|MotorcycleEnthusiast|1950,CARS
+MOVIES_WEEKLY|MoviesWeekly|1934,CINEMA
+NATIONAL_CELEBS|NationalCelebs|1948,POPULAR
+NATURE_FACTS|NatureFacts|1930,CHILDS
+NEWSDAY|Newsday|1989,POPULAR
+NEWTON|Newton|1956,POPULAR,SCIENCE
+NUMISATICS|Numisatics|1967
+OLD_WEST_LIFE|OldWestLife|1911
+OPEN_MIND|OpenMind|1953,SCIENCE
+OSCC_INSIDER|OSCCInsider|1951,CARS,SPORTS
+PALE_GNOME|PaleGnome|1990,HOBBY,GAMING
+PARENTAGE|Parentage|1989
+PAWS|Paws|1988,CHILDS
+PHILATELTY_LATE|PhilatelyLately|1990
+PHOTOSPREAD|Photospread|1986,ART
+PILED_DRIVER|Piledriver|1989,TEENS,SPORTS
+POLICE_FILES|PoliceFiles|1940,POLICE,CRIME
+PROLETARIAT|Proletariat|1917
+READINGS_MONTHLY|ReadingsMonthly|1920,POPULAR
+REAL_ESTATE_INVESTMENT|RealEstateInvestment|1982,RICH,BUSINESS
+REELING_IN_AND_GEAR|ReelinginandGear|1979,OUTDOORS
+REVELATIONS|Revelations|1970
+ROCK_OUT|RockOut|1980,MUSIC,TEENS
+RUNNING_LIFE|RunningLife|1986,HEALTH
+RUNNING_N_GUNNING|RunningnGunning|1978,FIREARM
+SCOPED|Scoped|1977,FIREARM
+SCREEN_SHRIEK|ScreenShriek|1963,HORROR
+SECOND_AMENDMENT|SecondAmendment|1990,FIREARM
+SHORTS_ILLUSTRATED|ShortsIllustrated|1954,FASHION
+SILVER_SCREEN|SilverScreen|1937,CINEMA
+SIXTEEN|Sixteen|1944,TEENS
+SKEPTICAL|Skeptical|1976,SCIENCE
+SONG_AND_DANCE|SongandDance|1921,MUSIC
+SORBES|Sorbes|1916,BUSINESS
+SOUTHERN_LITERARY_REVIEW|SouthernLiteraryReview|1911
+SPORTS_STATS|SportsStats|1900,SPORTS
+SPRINTER|Sprinter|1986,HEALTH
+ST_PATRICKS_JOURNAL|StPatricksJournal|1903
+STAND_YOUR_GROUND|StandYourGround|1988,FIREARM
+STOCK_TRENDS|StockTrends|1983,BUSINESS
+STYLE|Style|1957,FASHION
+STYLE_LIFE|StyleLife|1963
+SUSPECTS_AND_WITNESSES|SuspectsandWitnesses|1929,POLICE
+T_POWER|TPower|1985,GOLF,RICH,SPORTS
+TAKE_A_LIFE|TakeaLife|1990,CRIME
+TELLTALE|Telltale|1989,POPULAR
+THE_BICLOPS|TheBiclops|1984,HOBBY,GAMING
+THE_BIG_APPLE|TheBigApple|1925
+THE_FOREIGN_REVIEW|TheForeignReview|1914
+THE_NATIONALIST|TheNationalist|1955
+THE_WALL_STREET_POST|TheWallStreetPost|1923,BUSINESS
+THE_WORLD_WARS|TheWorldWars|1948,MILITARY
+THRESHER|Thresher|1966,TEENS,SPORTS
+TODAY_S_BUILDER|TodaysBuilder|1979
+TRAILBEATERS|Trailbeaters|1972,OUTDOORS
+TRUCKING_HEAVEN|TruckingHeaven|1975,CARS
+TRUE_CRIME_STORIES|TrueCrimeStories|1954,CRIME
+TRUE_SERIAL_KILLINGS|TrueSerialKillings|1970,HORROR,CRIME
+TTRPG|TTRPG|1987,HOBBY,GAMING
+TWITCHING_WEEKLY|TwitchingWeekly|1944,HOBBY
+UNPOPULAR_ELECTRONICS|UnpopularElectronics|1954,TECH,HOBBY
+UNSOLD_STORIES|UnsoldStories|1989
+UPPER_CRUST|UpperCrust|1987,RICH
+UPTO_ELEVEN|UptoEleven|1988,MUSIC
+VETERAN|Veteran|1970,MILITARY
+VHS_ENTHUSIAST|VHSEnthusiast|1988,CINEMA
+VITIMANIA_RX|VitimaniaRx|1966,HEALTH
+WATERCRAFT_AND_BIKES|WatercraftandBikes|1984,CARS,OUTDOORS
+WORLD_GEOGRAPH|WorldGeograph|1888,POPULAR
+WORLD_MUSIC|WorldMusic|1909,MUSIC
+WORLD_TRADE|WorldTrade|1920,POPULAR,BUSINESS
+WWC_INSIDER|WWCInsider|1987,TEENS,SPORTS
+Y|Y|1990,POPULAR
+YOUR_INVESTMENT_GUIDE|YourInvestmentGuide|1986,BUSINESS
+"#),
+    ("MagazineSubject", "MAGAZINE_SUBJECT", "magazine_subject", false, r#"
+ART|Art
+BUSINESS|Business
+CARS|Cars
+CHILDS|Childs
+CINEMA|Cinema
+CRIME|Crime
+FASHION|Fashion
+FIREARM|Firearm
+GAMING|Gaming
+GOLF|Golf
+HEALTH|Health
+HOBBY|Hobby
+HORROR|Horror
+HUMOR|Humor
+MILITARY|Military
+MUSIC|Music
+OUTDOORS|Outdoors
+POLICE|Police
+POPULAR|Popular
+RICH|Rich
+SCIENCE|Science
+SPORTS|Sports
+TECH|Tech
+TEENS|Teens
+"#),
+    ("MetaRecipe", "META_RECIPE", "meta_recipe", false, r#"
+ASSEMBLE_ADVANCED_FRAMEPACK|AssembleAdvancedFramepack
+ASSEMBLE_LARGE_FRAMEPACK|AssembleLargeFramepack
+ASSEMBLE_SHOULDER_ARMOR|Assemble_Shoulder_Armor
+BIND_SPEAR|BindSpear
+CAN_REINFORCE_WEAPON|CanReinforceWeapon
+CARVE_BAT|CarveBat
+FORGE_FILE|Forge_File
+FORGE_FINE_BUTTER_KNIVES|Forge_Fine_Butter_Knives
+FORGE_FINE_FORKS|Forge_Fine_Forks
+FORGE_FINE_SPOONS|Forge_Fine_Spoons
+FORGE_METALWORKING_CHISEL|Forge_Metalworking_Chisel
+KITCHEN_TOOLS|KitchenTools
+MAKE_BONE_ARMOR|MakeBoneArmor
+MAKE_BULLETPROOF_LIMB_ARMOR|MakeBulletproofLimbArmor
+MAKE_FLIES_CURE|MakeFliesCure
+MAKE_LARGE_BONE_BEAD|MakeLargeBoneBead
+MAKE_MAGAZINE_ARMOR|MakeMagazineArmor
+MAKE_RAILSPIKE_WEAPON|MakeRailspikeWeapon
+MAKE_SAWBLADE_WEAPON|MakeSawbladeWeapon
+MAKE_SPIKED_CLUB|MakeSpikedClub
+MAKE_STONE_BLADE|MakeStoneBlade
+MAKE_TIRE_ARMOR|MakeTireArmor
+MAKE_TIRE_SHOULDER_ARMOR_LEFT|MakeTireShoulderArmorLeft
+MAKE_WOOD_ARMOR|MakeWoodArmor
+SEW_BANDOLIER|SewBandolier
+SEW_CRUDE_LEATHER_BACKPACK|SewCrudeLeatherBackpack
+SEW_DRESS_KNEES|SewDressKnees
+SEW_HIDE_FANNY_BAG|SewHideFannyBag
+SEW_HIDE_PANTS|SewHidePants
+SEW_LONGJOHNS|SewLongjohns
+SEW_SHIRT|SewShirt
+SEW_SKIRT_KNEES|SewSkirtKnees
+SHARPEN_BONE|SharpenBone
+SPIKE_PADDING|SpikePadding
+"#),
+    ("MoodleType", "MOODLE_TYPE", "moodle_type", true, r#"
+ENDURANCE
+TIRED
+HUNGRY
+PANIC
+SICK
+BORED
+UNHAPPY
+BLEEDING
+WET
+HAS_A_COLD
+ANGRY
+STRESS
+THIRST
+INJURED
+PAIN
+HEAVY_LOAD
+DRUNK
+DEAD
+ZOMBIE
+HYPERTHERMIA
+HYPOTHERMIA
+WINDCHILL
+CANT_SPRINT
+UNCOMFORTABLE
+NOXIOUS_SMELL
+FOOD_EATEN
+"#),
+    ("Newspaper", "NEWSPAPER", "newspaper", true, r#"
+KENTUCKY_HERALD|KentuckyHerald|KentuckyHerald_July6,KentuckyHerald_July13,KentuckyHerald_July14,KentuckyHerald_July15,KentuckyHerald_July16
+KNOX_KNEWS|KnoxKnews|KnoxKnews_July1,KnoxKnews_July2,KnoxKnews_July3,KnoxKnews_July4,KnoxKnews_July5,KnoxKnews_July6
+LOUISVILLE_SUN_TIMES|LouisvilleSunTimes|LouisvilleSunTimes_July6,LouisvilleSunTimes_July13,LouisvilleSunTimes_July14,LouisvilleSunTimes_July15,LouisvilleSunTimes_July16
+NATIONAL_DISPATCH|NationalDispatch|NationalDispatch_July6,NationalDispatch_July7,NationalDispatch_July12,NationalDispatch_July13,NationalDispatch_July14,NationalDispatch_July15
+"#),
+    ("OldNewspaper", "OLD_NEWSPAPER", "old_newspaper", false, r#"
+BOWLING_GREEN_POST|BowlingGreenPost
+BRANDENBURG_BUGLE|BrandenburgBugle
+CHRISTIAN_BULLETIN|ChristianBulletin
+EVANSVILLE_POST|EvansvillePost
+KENTUCKY_HERALD|KentuckyHerald
+KENTUCKY_OBSERVER|KentuckyObserver
+KNOX_FRONTLINE|KnoxFrontline
+KNOX_KNEWS|KnoxKnews
+LOUISVILLE_STUDENT|LouisvilleStudent
+LOUISVILLE_SUN|LouisvilleSun
+LOUISVILLE_SUN_TIMES|LouisvilleSunTimes
+MULDRAUGH_MESSENGER|MuldraughMessenger
+NATIONAL_DISPATCH|NationalDispatch
+NATIONAL_FINANCE|NationalFinance
+OWENSBORO_OUTSIDER|OwensboroOutsider
+PADUCAH_POST|PaducahPost
+THE_CINCINNATI_TIMES|TheCincinnatiTimes
+THE_KENTUCKY_DEFENDER|TheKentuckyDefender
+THE_LEXINGTON_VOICE|TheLexingtonVoice
+THE_LONDON_POST|TheLondonPost
+WALL_STREET_INSIDER|WallStreetInsider
+WASHINGTON_HERALD|WashingtonHerald
+"#),
+    ("PetName", "PET_NAME", "pet_name", false, r#"
+ACE|Ace
+ACORN|Acorn
+AMERICA|America
+ARCHIE|Archie
+AVOCADO|Avocado
+BABY|Baby
+BACON|Bacon
+BADGER|Badger
+BAGEL|Bagel
+BAILEY|Bailey
+BANDIT|Bandit
+BEANIE|Beanie
+BEANS|Beans
+BELLA|Bella
+BELLE|Belle
+BEN|Ben
+BERSERKER|Berserker
+BERT|Bert
+BESS|Bess
+BISCUIT|Biscuit
+BLONDIE|Blondie
+BLOSSOM|Blossom
+BORIS|Boris
+BOXER|Boxer
+BRANDY|Brandy
+BRUCE|Bruce
+BRUNO|Bruno
+BUBBLE|Bubble
+BUBBLES|Bubbles
+BUCK|Buck
+BUCKSHOT|Buckshot
+BUD|Bud
+BUDDY|Buddy
+BULLET|Bullet
+BUTTERCUP|Buttercup
+CALLY|Cally
+CHAPLIN|Chaplin
+CHARLIE|Charlie
+CHIEF|Chief
+CHOCOLATE|Chocolate
+CHOPPER|Chopper
+CHRONOS|Chronos
+CLAUDE|Claude
+CLEAVER|Cleaver
+CLOUD|Cloud
+CLOVER|Clover
+COCO|Coco
+COFFEE|Coffee
+COOKIE|Cookie
+COOPER|Cooper
+COPPER|Copper
+CROCKETT|Crockett
+CUPCAKE|Cupcake
+DAISY|Daisy
+DAKOTA|Dakota
+DOCTOR|Doctor
+DOT|Dot
+DUDE|Dude
+DUKE|Duke
+DYLAN|Dylan
+ED|Ed
+ELLE|Elle
+FIFI|Fifi
+FLORA|Flora
+FLUFFY|Fluffy
+FLUFFYFOOT|Fluffyfoot
+FREDDY|Freddy
+FRAIDY|Fraidy
+FREEDOM|Freedom
+FROSTY|Frosty
+FUDGE|Fudge
+FURBERT|Furbert
+GINGER|Ginger
+GOBLIN|Goblin
+GOLDIE|Goldie
+GRAVY|Gravy
+GRIFFIN|Griffin
+GUNNER|Gunner
+HARGRAVE|Hargrave
+HARRY|Harry
+HAZEL|Hazel
+HERB|Herb
+HOLLY|Holly
+HONEY|Honey
+JACK|Jack
+JACQUES|Jacques
+JAY|Jay
+JENNY|Jenny
+JILL|Jill
+JILLY|Jilly
+JOKER|Joker
+JOSH|Josh
+JOSHIE|Joshie
+JOSS|Joss
+JULIET|Juliet
+KAI|Kai
+KATANA|Katana
+KATJA|Katja
+KENTUCKY|Kentucky
+LADDIE|Laddie
+LADY|Lady
+LARRY|Larry
+LASER|Laser
+LAVENDER|Lavender
+LAZ|Laz
+LESTER|Lester
+LIBERTY|Liberty
+LILY|Lily
+LINCOLN|Lincoln
+LITTLEGRAY|LittleGray
+LORD_PUDDINGTON|Lord Puddington
+LOUIS|Louis
+LOUISE|Louise
+LOVELY|Lovely
+LUCY|Lucy
+LULU|Lulu
+LUNA|Luna
+MACHETE|Machete
+MADAME|Madame
+MAGNUM|Magnum
+MANGO|Mango
+MANTELL|Mantell
+MARGE|Marge
+MARIA|Maria
+MAULER|Mauler
+MAX|Max
+MAYO|Mayo
+MILKSHAKE|Milkshake
+MISTER|Mister
+MISTY|Misty
+MOLLY|Molly
+MOON|Moon
+MOSS|Moss
+MR_CHEESE|MrCheese
+MR_WAFFLES|Mr Waffles
+MUFFIN|Muffin
+NICKI|Nicki
+NIKO|Niko
+NUGGET|Nugget
+ODIN|Odin
+ORCA|Orca
+ORCHID|Orchid
+OSCAR|Oscar
+PANCAKE|Pancake
+PANCHO|Pancho
+PATRIOT|Patriot
+PAULY|Pauly
+PENNY|Penny
+PEPPER|Pepper
+PIKE|Pike
+PIPSQUEAK|Pipsqueak
+PISTOL|Pistol
+PLONKIE|Plonkie
+POINTER|Pointer
+POLLY|Polly
+POPPY|Poppy
+PRIMROSE|Primrose
+PRINCE|Prince
+PRINCESS|Princess
+PUDDING|Pudding
+PUMPKIN|Pumpkin
+PUPPERS|Puppers
+RADA|Rada
+RAINBOW|Rainbow
+RANGER|Ranger
+RASPBERRY|Raspberry
+REVOLVER|Revolver
+REX|Rex
+RIVER|River
+ROCKY|Rocky
+RODNEY|Rodney
+ROMAN|Roman
+ROMEO|Romeo
+ROOSEVELT|Roosevelt
+ROSEMARY|Rosemary
+ROSIE|Rosie
+ROVER|Rover
+ROY|Roy
+RUA|Rua
+RUBY|Ruby
+RUCA|Ruca
+SAGE|Sage
+SALLY|Sally
+SAM|Sam
+SAMMY|Sammy
+SANDY|Sandy
+SANTA|Santa
+SCOTT|Scott
+SCOUT|Scout
+SHADOW|Shadow
+SHEP|Shep
+SID|Sid
+SILVER|Silver
+SIREN|Siren
+SNIPER|Sniper
+SNOWIE|Snowie
+SOLDIER|Soldier
+SPARKY|Sparky
+SPIFFO|Spiffo
+SPIRAL|Spiral
+SPOT|Spot
+SQUEAK|Squeak
+STRAWBERRY|Strawberry
+SUGAR|Sugar
+SWEETIE|Sweetie
+TAMMY|Tammy
+TED|Ted
+TEDDY|Teddy
+TERRY|Terry
+THOR|Thor
+TIA|Tia
+TIGER|Tiger
+TINKLER|Tinkler
+TOBY|Toby
+TOFFEE|Toffee
+TOMMY|Tommy
+TRIXIE|Trixie
+TWINKLE|Twinkle
+VIC|Vic
+VIOLET|Violet
+WALLY|Wally
+WASHINGTON|Washington
+WATERFALL|Waterfall
+WHIMBLY|Whimbly
+WHISKEY|Whiskey
+WILLOW|Willow
+WOODY|Woody
+YORKIE|Yorkie
+ZUKO|Zuko
+"#),
+    ("Photo", "PHOTO", "photo", false, r#"
+A_BABY|aBaby
+A_BATTLEFIELD_MEDIC|aBattlefieldMedic
+A_BATTLEFIELD_NURSE|aBattlefieldNurse
+A_BEAUTIFUL_YOUNG_WOMAN|aBeautifulYoungWoman
+A_BIG_HOUSE|aBigHouse
+A_BIRTH_CERTIFICATE|aBirthCertificate
+A_BRIDE_GETTING_READY_FOR_HER_WEDDING|aBrideGettingReadyForHerWedding
+A_BUILDING_BEING_BUILT|aBuildingBeingBuilt
+A_BUILDING_ON_FIRE|aBuildingonFire
+A_BUSINESS_MARKET|aBusyMarket
+A_BUSY_STREET|aBusyStreet
+A_CABIN|aCabin
+A_CAMP|aCamp
+A_CAR_CRASH|aCarCrash
+A_CARNIVAL|aCarnival
+A_CATTLE_DRIVE|aCattleDrive
+A_CHILD|aChild
+A_CIRCUS|aCircus
+A_CITY|aCity
+A_CIVIL_WAR_BATTLEFIELD|aCivilWarBattlefield
+A_CIVIL_WAR_SOLDIER|aCivilWarSoldier
+A_COUPLE_HOLDING_HANDS|aCoupleHoldingHands
+A_COUPLE_KISSING|aCoupleKissing
+A_COUPLE_WITH_A_BABY|aCoupleWithaBaby
+A_COWBOY|aCowboy
+A_DEAD_BODY|aDeadBody
+A_DEATH_CERTIFICATE|aDeathCertificate
+A_FAMILY|aFamily
+A_FAMILY_CELEBRATING_THANKSGIVING|aFamilyCelebratingThanksgiving
+A_FAMILY_HAVING_CHRISTMAS_DINNER|aFamilyHavingChristmasDinner
+A_FAMOUS_OUTLAW|aFamousOutlaw
+A_FAMOUS_PERSON_FROM_A_LONG_TIME_AGO|aFamousPersonFromaLongTimeAgo
+A_FIRST_WORLD_WAR_SOLDIER|aFirstWorldWarSoldier
+A_FLOOD|aFlood
+A_FORT|aFort
+A_FRONTIER_FAMILY|aFrontierFamily
+A_FRONTIERSMAN|aFrontiersman
+A_GENTLEMAN|aGentleman
+A_GHOST|aGhost
+A_GROOM_GETTING_READY_FOR_HIS_WEDDING|aGroomGettingReadyForHisWedding
+A_GROUP_OF_ABOLITIONISTS|aGroupofAbolitionists
+A_GROUP_OF_CHILDREN|aGroupofChildren
+A_GROUP_OF_CIVIL_WAR_SOLDIERS|aGroupofCivilWarSoldiers
+A_GROUP_OF_COWBOYS|aGroupofCowboys
+A_GROUP_OF_FIRST_WORLD_WAR_SOLDIERS|aGroupofFirstWorldWarSoldiers
+A_GROUP_OF_KOREAN_WAR_SOLDIERS|aGroupofKoreanWarSoldiers
+A_GROUP_OF_MEN|aGroupofMen
+A_GROUP_OF_NATIVE_AMERICANS|aGroupofNativeAmericans
+A_GROUP_OF_PACIFISTS|aGroupofPacifists
+A_GROUP_OF_PEOPLE|aGroupofPeople
+A_GROUP_OF_PEOPLE_IN_BED|aGroupofPeopleinBed
+A_GROUP_OF_PROHIBITIONISTS|aGroupofProhibitionists
+A_GROUP_OF_PROTESTORS|aGroupofProtestors
+A_GROUP_OF_SCHOOLBOYS|aGroupofSchoolboys
+A_GROUP_OF_SCHOOLCHILDREN|aGroupofSchoolchildren
+A_GROUP_OF_SCHOOLGIRLS|aGroupofSchoolgirls
+A_GROUP_OF_SECOND_WORLD_WAR_SOLDIERS|aGroupofSecondWorldWarSoldiers
+A_GROUP_OF_SPIRITUALISTS|aGroupofSpiritualists
+A_GROUP_OF_SUFFRAGETTES|aGroupofSuffragettes
+A_GROUP_OF_UNCLOTHED_PEOPLE|aGroupofUnclothedPeople
+A_GROUP_OF_UNUSUAL_PLANTS|aGroupofUnusualPlants
+A_GROUP_OF_WOMEN|aGroupofWomen
+A_GROUP_OF_YOUNG_PEOPLE|aGroupofYoungPeople
+A_GRUESOME_SCENE|aGruesomeScene
+A_GUN|aGun
+A_HANDSOME_YOUNG_MAN|aHandsomeYoungMan
+A_HOMESTEADER_FAMILY|aHomesteaderFamily
+A_HORSE_DRAWING_A_PLOW|aHorseDrawingaPlow
+A_HORSE_RACE|aHorseRace
+A_HORSEDRAWN_CARRIAGE_ARRIVING_AT_A_CHURCH|aHorsedrawnCarriageArrivingataChurch
+A_HOUSE|aHouse
+A_HOUSE_BEING_BUILT|aHouseBeingBuilt
+A_HUNTER|aHunter
+A_KOREAN_WAR_SOLDIER|aKoreanWarSoldier
+A_LADY|aLady
+A_LANDMARK_BEING_BUILT|aLandmarkBeingBuilt
+A_LANDSCAPE|aLandscape
+A_LARGE_PUBLIC_EVENT|aLargePublicEvent
+A_LEADER|aLeader
+A_LICENSE_PLATE|aLicensePlate
+A_MAN|aMan
+A_MAN_ON_A_BICYCLE|aManonaBicycle
+A_MAN_WITH_A_LARGE_MUSTACHE|aManwithaLargeMustache
+A_MAN_WITH_A_LONG_BEARD|aManwithaLongBeard
+A_MARRIAGE_CERTIFICATE|aMarriageCertificate
+A_MILITARY_CAMP|aMilitaryCamp
+A_MILITARY_OFFICER|aMilitaryOfficer
+A_MISSING_PERSON|aMissingPerson
+A_MUGSHOT|aMugshot
+A_NATIVE_AMERICAN|aNativeAmerican
+A_NERVOUS_PERSON|aNervousPerson
+A_NINETEENTH_CENTURY_FAMILY|aNineteenthCenturyFamily
+A_OUTLAW|anOutlaw
+A_PADDLE_STEAMER_ON_THE_OHIO|aPaddleSteamerontheOhio
+A_PARADE|aParade
+A_PARTY|aParty
+A_PATERNITY_TEST|aPaternityTest
+A_PERSON_IN_A_COMPROMISING_POSITION|aPersoninaCompromisingPosition
+A_PERSON_WHO_IS_TIED_UP|aPersonWho'sTiedUp
+A_PERSON_WITH_CROSSHAIRS_ON_THEIR_FACE|aPersonwithCrosshairsonTheirFace
+A_PERSON_WITH_THEIR_FACE_CROSSED_OUT|aPersonWithTheirFaceCrossedOut
+A_PET|aPet
+A_PILE_OF_CASH|aPileofCash
+A_POLICE_OFFICER|aPoliceOfficer
+A_POLITICAL_MEETING|aPoliticalMeeting
+A_POLITICIAN|aPolitician
+A_PRESIDENT|aPresident
+A_RELIGIOUS_LEADER|aReligiousLeader
+A_RELIGIOUS_SERVICE|aReligiousService
+A_ROMANTIC_NATURE|aRomanticNature
+A_RUGGED_CABIN|aRuggedCabin
+A_SAILING_SHIP|aSailingShip
+A_SALOON|aSaloon
+A_SEANCE|aSeance
+A_SECOND_WORLD_WAR_SOLDIER|aSecondWorldWarSoldier
+A_SHERIFF|aSheriff
+A_SMALL_HOUSE|aSmallHouse
+A_SPORTS_GAME|aSportsGame
+A_STEAM_TRAIN|aSteamTrain
+A_STEAMSHIP|aSteamship
+A_STREET_OF_WOODEN_BUILDINGS|aStreetofWoodenBuildings
+A_SUSPICIOUS_GROUP_OF_PEOPLE|aSuspiciousGroupofPeople
+A_SUSPICIOUS_MEETING|aSuspiciousMeeting
+A_SUSPICIOUS_OBJECT|aSuspiciousObject
+A_SUSPICIOUS_PERSON|aSuspiciousPerson
+A_TEENAGER|aTeenager
+A_TOWN|aTown
+A_TRAIN_STATION_IN_THE_OLD_DAYS|aTrainStationintheOldDays
+A_TYPICAL_WESTERN_SCENE|aTypicalWesternScene
+A_VACATION|aVacation
+A_WAGON_TRAIN|aWagonTrain
+A_WANTED_FUGITIVE|aWantedFugitive
+A_WEDDING|aWedding
+A_WELL_BUILT_CABIN|aWellBuiltCabin
+A_WOMAN|aWoman
+A_WOMAN_ON_A_BICYCLE|aWomanonaBicycle
+A_WOMAN_WITH_A_HUGE_HAT|aWomanwithaHugeHat
+A_YOUNG_COUPLE|aYoungCouple
+A_YOUNG_MAN|aYoungMan
+A_YOUNG_WOMAN|aYoungWoman
+AN_ARTICLE_ABOUT_A_CRIME|anArticleAboutaCrime
+AN_ILLICIT_NATURE|anIllicitNature
+AN_OUTDATED_PIECE_OF_TECHNOLOGY|anOutdatedPieceofTechnology
+AN_UNCLOTHED_COUPLE|anUnclothedCouple
+CASH|Cash
+CHILDREN_PLAYING|ChildrenPlaying
+IMMIGRANTS|Immigrants
+IMMIGRANTS_IN_THEIR_NATIVE_DRESS|ImmigrantsintheirNativeDress
+LOUISVILLE|Louisville
+MINERS|Miners
+PEOPLE_DANCING_AT_A_WEDDING|PeopleDancingataWedding
+PEOPLE_DRESSED_UP|PeopleDressedUp
+PEOPLE_FARMING|PeopleFarming
+PEOPLE_ON_A_HORSE_DRAWN_BUGGY|PeopleonaHorseDrawnBuggy
+PEOPLE_PLAYING_BASEBALL|PeoplePlayingBaseball
+PEOPLE_PLAYING_FOOTBALL|PeoplePlayingFootball
+PEOPLE_SITTING_TOGETHER|PeopleSittingTogether
+PEOPLE_STANDING_TOGETHER|PeopleStandingTogether
+PEOPLE_WITH_AN_EARLY_MOTORCAR|PeopleWithanEarlyMotorcar
+PEOPLE_WORKING|PeopleWorking
+PEOPLE_WORKING_IN_A_FACTORY|PeopleWorkinginaFactory
+PRISONERS|Prisoners
+SECURITY_FOOTAGE|SecurityFootage
+SOME_DUBIOUS_DOCUMENTS|SomeDubiousDocuments
+SOMEONE_BEING_ARRESTED|SomeoneBeingArrested
+SOMEONE_COMMITTING_ILL_DEEDS|SomeoneCommittingIllDeeds
+SOMEONE_CONSUMING_A_SUSPICIOUS_SUBSTANCE|SomeoneConsumingaSuspiciousSubstance
+SOMEONE_FIRING_A_GUN|SomeoneFiringaGun
+SOMEONE_FORGOTTEN|SomeoneForgotten
+SOMEONE_HANDING_OVER_AN_ENVELOPE|SomeoneHandingOveranEnvelope
+SOMEONE_HOLDING_A_VERY_LARGE_VEGETABLE|SomeoneHoldingaVeryLargeVegetable
+SOMEONE_RECEIVING_A_BRIEFCASE|SomeoneReceivingaBriefcase
+SOMEONE_RECEIVING_A_PACKAGE|SomeoneReceivingaPackage
+SOMEONE_TRYING_TO_HIDE|SomeoneTryingtoHide
+SOMEONE_UNCLOTHED|SomeoneUnclothed
+SOMEONES_ANCESTORS|SomeonesAncestors
+SOMETHING_SAUCY|SomethingSaucy
+SOMETHING_TOO_FADED_TO_MAKE_OUT|SomethingTooFadedtoMakeOut
+SOMETHING_TOO_STAINED_TO_MAKE_OUT|SomethingTooStainedtoMakeOut
+THREE_PEOPLE_IN_BED|ThreePeopleinBed
+TWO_MEN_KISSING|TwoMenKissing
+TWO_PEOPLE_IN_BED|TwoPeopleinBed
+TWO_PEOPLE_KISSING|TwoPeopleKissing
+TWO_PEOPLE_SHAKING_HANDS|TwoPeopleShakingHands
+TWO_WOMEN_KISSING|TwoWomenKissing
+A_BABY_LEARNING_TO_WALK|aBabyLearningtoWalk
+A_BABY_PLAYING_WITH_TOYS|aBabyPlayingWithToys
+A_BABY_WITH_A_KITTEN|aBabywithaKitten
+A_BABY_WITH_A_PUPPY|aBabywithaPuppy
+A_BABY_WITH_A_TEDDY_BEAR|aBabyWithaTeddyBear
+A_BAND|aBand
+A_BASEBALL_GAME|aBaseballGame
+A_BASKETBALL_GAME|aBasketballGame
+A_BEACH_PARTY|aBeachParty
+A_BEACHSIDE_VACATION|aBeachsideVacation
+A_BEAR|aBear
+A_BEAUTIFUL_VISTA|aBeautifulVista
+A_BIRD|aBird
+A_BIRTHDAY_PARTY|aBirthdayParty
+A_BOAT|aBoat
+A_BRIDE|aBride
+A_BRIDE_AND_GROOM_EXCHANGING_RINGS|aBrideandGroomExchangingRings
+A_BRIDE_WALKING_DOWN_THE_AISLE|aBrideWalkingDowntheAisle
+A_BRIDE_WITH_A_BOUQUET|aBridewithaBouquet
+A_BUILDING|aBuilding
+A_CAMERA_SHY_OLD_LADY|aCameraShyOldLady
+A_CAMERA_SHY_OLD_MAN|aCameraShyOldMan
+A_CAR|aCar
+A_CAT|aCat
+A_CELEBRATION|aCelebration
+A_CEREMONY|aCeremony
+A_CHILD_PLAYING_CHESS|aChildPlayingChess
+A_CHILD_PLAYING_DRESSUP|aChildPlayingDressup
+A_CHILD_PLAYING_WITH_A_CAT|aChildPlayingWithaCat
+A_CHILD_PLAYING_WITH_A_DOG|aChildPlayingWithaDog
+A_CHILD_PLAYING_WITH_A_DOLL|aChildPlayingWithaDoll
+A_CHILD_PLAYING_WITH_A_TOY_CAR|aChildPlayingWithaToyCar
+A_CHILD_PLAYING_WITH_A_TOY_ROCKET|aChildPlayingWithaToyRocket
+A_CHILD_VISITING_SANTA|aChildVisitingSanta
+A_CHILD_WEARING_A_UNIFORM|aChildWearingaUniform
+A_CHILDS_BIRTHDAY_PARTY|aChildsBirthdayParty
+A_CHRISTMAS_DINNER|aChristmasDinner
+A_CLASSROOM|aClassroom
+A_CONCERT|aConcert
+A_COUPLE_CUTTING_THEIR_WEDDING_CAKE|aCoupleCuttingTheirWeddingCake
+A_COUPLE_DANCING|aCoupleDancing
+A_COUPLE_HAVING_A_ROMANTIC_DINNER|aCoupleHavingaRomanticDinner
+A_COUPLE_HAVING_A_ROMANTIC_PICNIC|aCoupleHavingaRomanticPicnic
+A_COUPLE_IN_FRONT_OF_A_HOUSE|aCoupleinFrontofaHouse
+A_COUPLE_LAUGHING|aCoupleLaughing
+A_COUPLE_RELAXING_ON_A_BEACH|aCoupleRelaxingonaBeach
+A_COUPLE_WEARING_MATCHING_OUTFITS|aCoupleWearingMatchingOutfits
+A_COW|aCow
+A_CRAWLING_BABY|aCrawlingBaby
+A_CROWD|aCrowd
+A_CRYING_CHILD|aCryingChild
+A_CRYING_CHILD_VISITING_SANTA|aCryingChildVisitingSanta
+A_CUTE_ANIMAL|aCuteAnimal
+A_DANCE|aDance
+A_DARKLY_DRESSED_TEENAGER|aDarklyDressedTeenager
+A_DEAD_ANIMAL|aDeadAnimal
+A_DEER|aDeer
+A_DOG|aDog
+A_DOG_AND_A_CAT|aDogandaCat
+A_FAMILY_RELAXING_ON_A_BEACH|aFamilyRelaxingonaBeach
+A_FAMILY_WEARING_MATCHING_HALLOWEEN_COSTUMES|aFamilyWearingMatchingHalloweenCostumes
+A_FAMILY_WEARING_MATCHING_OUTFITS|aFamilyWearingMatchingOutfits
+A_FAMILY_WITH_A_CHILD|aFamilywithaChild
+A_FAMILY_WITH_CHILDREN|aFamilywithChildren
+A_FAMOUS_PERSON|aFamousPerson
+A_FAMOUS_PLACE|aFamousPlace
+A_FARMER|aFarmer
+A_FINISHED_PRODUCT|aFinishedProject
+A_FIRST_BIRTHDAY_PARTY|aFirstBirthdayParty
+A_FOOTBALL_GAME|aFootballGame
+A_FOREIGN_VACATION|aForeignVacation
+A_FOREST|aForest
+A_FOX|aFox
+A_FUSSY_CHILD|aFussyChild
+A_GARDEN|aGarden
+A_GET_TOGETHER|aGetTogether
+A_GRADUATION|aGraduation
+A_GROOM|aGroom
+A_GROUP_OF_CYCLISTS|aGroupofCyclists
+A_GROUP_OF_HORSES|aGroupofHorses
+A_GROUP_OF_HUNTERS|aGroupofHunters
+A_GROUP_OF_PEOPLE_LAUGHING|aGroupofPeopleLaughing
+A_GROUP_OF_STUDENTS|aGroupofStudents
+A_HAMSTER|aHamster
+A_HORSE|aHorse
+A_HUNTER_POSING_WITH_THEIR_KILL|aHunterPosingwithTheirKill
+A_KITTEN|aKitten
+A_LAKE|aLake
+A_LANDMARK|aLandmark
+A_LARGE_GROUP_OF_PEOPLE|aLargeGroupofPeople
+A_LAUGHING_CHILD|aLaughingChild
+A_LONELY_LOOKING_CHILD|aLonelyLookingChild
+A_MAN_LAUGHING|aManLaughing
+A_MAN_WEARING_A_UNIFORM|aManWearingaUniform
+A_MAN_WITH_A_BABY|aManWithaBaby
+A_MEAL|aMeal
+A_MESSY_BABY|aMessyBaby
+A_MOTORCYCLE|aMotorcycle
+A_NEATLY_DRESSED_CHILD|aNeatlyDressedChild
+A_NEWLY_MARRIED_COUPLE_DANCING_TOGETHER|aNewlyMarriedCoupleDancingTogether
+A_NEWLY_MARRIED_COUPLE_HOLDING_HANDS|aNewlyMarriedCoupleHoldingHands
+A_NEWLY_MARRIED_COUPLE_KISSING|aNewlyMarriedCoupleKissing
+A_PAIR_OF_SLEEPING_CHILDREN|aPairofSleepingChildren
+A_PAIR_OF_TEENAGERS_IN_LOVE|aPairofTeenagersinLove
+A_PERSON|aPerson
+A_PHOTO_WITH_A_PERSON_CUT_OUT|aPhotoWithaPersonCutOut
+A_PICNIC|aPicnic
+A_PLANE|aPlane
+A_POLITICAL_RALLY|aPoliticalRally
+A_PROM|aProm
+A_PUPPY|aPuppy
+A_RABBIT|aRabbit
+A_RACCOON|aRaccoon
+A_RAINY_DAY|aRainyDay
+A_RECITAL|aRecital
+A_REUNION|aReunion
+A_RIVER|aRiver
+A_ROAD|aRoad
+A_ROAD_TRIP|aRoadTrip
+A_ROOM|aRoom
+A_SCHOOL_PLAY|aSchoolPlay
+A_SECOND_BIRTHDAY_PARTY|aSecondBirthdayParty
+A_SHIP|aShip
+A_SKIING_VACATION|aSkiingVacation
+A_SLEEPING_BABY|aSleepingBaby
+A_SLEEPING_CAT|aSleepingCat
+A_SLEEPING_CHILD|aSleepingChild
+A_SLEEPING_DOG|aSleepingDog
+A_SLEEPING_GRANDFATHER|aSleepingGrandfather
+A_SLEEPING_GRANDMOTHER|aSleepingGrandmother
+A_SLEEPING_KITTEN|aSleepingKitten
+A_SLEEPING_PUPPY|aSleepingPuppy
+A_SMALL_CHILDS_BIRTHDAY_PARTY|aSmallChildsBirthdayParty
+A_SMILING_BABY|aSmilingBaby
+A_SMILING_COUPLE|aSmilingCouple
+A_SMILING_FAMILY|aSmilingFamily
+A_SNAKE|aSnake
+A_SOCCER_GAME|aSoccerGame
+A_SPECIAL_EVENT|aSpecialEvent
+A_SPORTS_CAR|aSportsCar
+A_STREET|aStreet
+A_SUNNY_DAY|aSunnyDay
+A_SUNRISE|aSunrise
+A_SUNSET|aSunset
+A_TEENAGE_BAND|aTeenageBand
+A_TEENAGERS_BIRTHDAY_PARTY|aTeenagersBirthdayParty
+A_THIRD_BIRTHDAY_PARTY|aThirdBirthdayParty
+A_TRAIN|aTrain
+A_VACATION_TO_ASIA|aVacationtoAsia
+A_VACATION_TO_CALIFORNIA|aVacationtoCalifornia
+A_VACATION_TO_EUROPE|aVacationtoEurope
+A_VACATION_TO_FLORIDA|aVacationtoFlorida
+A_VACATION_TO_HAWAII|aVacationtoHawaii
+A_VACATION_TO_LAS_VEGAS|aVacationtoLasVegas
+A_VACATION_TO_LONDON|aVacationtoLondon
+A_VACATION_TO_NEW_YORK|aVacationtoNewYork
+A_VACATION_TO_PARIS|aVacationtoParis
+A_VACATION_TO_SOUTH_AMERICA|aVacationtoSouthAmerica
+A_VACATION_TO_THE_GRAND_CANYON|aVacationtotheGrandCanyon
+A_VACATION_TO_WASHINGTON_DC|aVacationtoWashingtonDC
+A_VEHICLE|aVehicle
+A_VIEW_FROM_A_WINDOW|aViewfromaWindow
+A_WEDDING_CAR_ARRIVING_AT_A_CHURCH|aWeddingCarArrivingataChurch
+A_WEDDING_PHOTO_WITH_A_PERSON_CUT_OUT|aWeddingPhotoWithaPersonCutOut
+A_WEDDING_RECEPTION|aWeddingReception
+A_WELL_DRESSED_OLD_MAN|aWellDressedOldMan
+A_WILD_ANIMAL|aWildAnimal
+A_WILD_BIRD|aWildBird
+A_WOMAN_LAUGHING|aWomanLaughing
+A_WOMAN_WEARING_A_UNIFORM|aWomanWearingaUniform
+A_WOMAN_WITH_A_BABY|aWomanWithaBaby
+A_YOUNG_COUPLE_DANCING|aYoungCoupleDancing
+A_YOUNG_MAN_WEARING_A_UNIFORM|aYoungManWearingaUniform
+A_YOUNG_MANS_BIRTHDAY_PARTY|aYoungMansBirthdayParty
+A_YOUNG_WOMAN_WEARING_A_UNIFORM|aYoungWomanWearingaUniform
+A_YOUNG_WOMANS_BIRTHDAY_PARTY|aYoungWomansBirthdayParty
+AN_AWARD_CEREMONY|anAwardCeremony
+AN_AWKWARD_YOUNG_COUPLE|anAwkwardYoungCouple
+AN_ELDERLY_COUPLE|anElderlyCouple
+AN_EMBARASSED_OLD_LADY|anEmbarrassedOldLady
+AN_EMBARASSED_OLD_MAN|anEmbarrassedOldMan
+AN_EMBARASSED_TEENAGER|anEmbarrassedTeenager
+AN_EMPTY_ROOM|anEmptyRoom
+AN_EMPTY_STREET|anEmptyStreet
+AN_ENGAGEMENT_RING|anEngagementRing
+AN_EVERYDAY_OBJECT|anEverydayObject
+AN_ICE_HOCKEY_GAME|anIceHockeyGame
+AN_OLD_CAR|anOldCar
+AN_OLD_COUPLE_DANCING|anOldCoupleDancing
+AN_OLD_LADY_IN_HER_BEST_HAT|anOldLadyinHerBestHat
+AN_OLD_MAN|anOldMan
+AN_OLD_TREE|anOldTree
+AN_OLD_WOMAN|anOldWoman
+AN_OUTING|anOuting
+ANIMALS|Animals
+ARTWORK|Artwork
+BRIDESMAIDS|Bridesmaids
+CAMPERS|Campers
+CHILDREN|Children
+CHILDREN_IN_A_PLAYGROUND|ChildreninaPlayground
+CHILDREN_PLAYING_BASEBALL|ChildrenPlayingBaseball
+CHILDREN_PLAYING_BASKETBALL|ChildrenPlayingBasketball
+CHILDREN_PLAYING_FOOTBALL|ChildrenPlayingFootball
+CHILDREN_PLAYING_ON_A_SLIDE|ChildrenPlayingonaSlide
+CHILDREN_PLAYING_ON_A_SWING|ChildrenPlayingonaSwing
+CHILDREN_PLAYING_SOCCER|ChildrenPlayingSoccer
+CLOUDS|Clouds
+CO_WORKERS|Co-workers
+COPRS|Cops
+DOGS_PLAYING|DogsPlaying
+FARM_ANIMALS|FarmAnimals
+FLOWERS|Flowers
+FOUR_PEOPLE|FourPeople
+GARBAGE|Garbage
+GIFTS|Gifts
+GRANDPARENTS_AND_GRANDCHILDREN|GrandparentsandGrandchildren
+GRANDPARENTS_WITH_A_GRANDCHILD|GrandparentsWithaGrandchild
+GROOMSMEN|Groomsmen
+HIKERS|Hikers
+HUNTERS|Hunters
+KITTENS|Kittens
+LAMBS|Lambs
+MOUNTAINS|Mountains
+NATURE|Nature
+NOTHING_IN_PARTICULAR|NothinginParticular
+PEOPLE|People
+PEOPLE_CELEBRATING_INDEPENDANCE_DAY|PeopleCelebratingIndependenceDay
+PEOPLE_CELEBRATING_SOMETHING|PeopleCelebratingSomething
+PEOPLE_DANCING|PeopleDancing
+PEOPLE_DRINKING_TOGETHER|PeopleDrinkingTogether
+PEOPLE_EAT_A_BARBECUE|PeopleataBarbecue
+PEOPLE_HANGING_OUT|PeopleHangingOut
+PEOPLE_HAVING_A_GOOD_TIME|PeopleHavingaGoodTime
+PEOPLE_HUGGING|PeopleHugging
+PEOPLE_IN_FANCY_DRESS|PeopleinFancyDress
+PEOPLE_PARTYING|PeoplePartying
+PEOPLE_PLAYING_A_GAME|PeoplePlayingaGame
+PEOPLE_PLAYING_SPORTS|PeoplePlayingSports
+PEOPLE_POSING|PeoplePosing
+PEOPLE_RELAXING_ON_A_BEACH|PeopleRelaxingonaBeach
+PEOPLE_RELAXING_ON_VACATION|PeopleRelaxingonVacation
+PEOPLE_STANDING_TOGETHER_AWKWARDLY|PeopleStandingTogetherAwkwardly
+PEOPLE_SWIMMING|PeopleSwimming
+PEOPLE_WAITING_IN_AN_AIRPORT|PeopleWaitinginanAirport
+PETS|Pets
+PUPPIES|Puppies
+SANTA_CLAUS|SantaClaus
+SLEEPING_CHILDREN|SleepingChildren
+SMILING_TRAIN|SmilingPeople
+SOLDIERS|Soldiers
+SOMEONE_COOKING|SomeoneCooking
+SOMEONE_DOING_CARPENTRY|SomeoneDoingCarpentry
+SOMEONE_DOING_DIY|SomeoneDoingDIY
+SOMEONE_DRESSED_AS_A_COWBOY|SomeoneDressedasaCowboy
+SOMEONE_DRESSED_AS_A_COWGIRL|SomeoneDressedasaCowgirl
+SOMEONE_DRESSED_AS_A_GHOST|SomeoneDressedasaGhost
+SOMEONE_DRESSED_AS_A_MONSTER|SomeoneDressedasaMonster
+SOMEONE_DRESSED_AS_A_VAMPIRE|SomeoneDressedasaVampire
+SOMEONE_DRESSED_AS_AN_ELF|SomeoneDressedasanElf
+SOMEONE_DRIVING|SomeoneDriving
+SOMEONE_GIVING_A_WEDDING_SPEECH|SomeoneGivingaWeddingSpeech
+SOMEONE_HOLDING_A_BIG_FISH|SomeoneHoldingaBigFish
+SOMEONE_HOLDING_A_NEWBORN_BABY|SomeoneHoldingaNewbornBaby
+SOMEONE_IN_A_HOSPITAL|SomeoneinHospital
+SOMEONE_IN_A_STRANGE_OUTFIT|SomeoneinaStrangeOutfit
+SOMEONE_MAKING_A_RUDE_GESTURE_AT_THE_CAMERA|SomeoneMakingaRudeGestureattheCamera
+SOMEONE_MEETING_A_FAMOUS_PERSON|SomeoneMeetingaFamousPerson
+SOMEONE_PLAYING_A_GAME|SomeonePlayingaGame
+SOMEONE_PLAYING_MUSIC|SomeonePlayingMusic
+SOMEONE_POSING_WITH_A_BIG_TRUCK|SomeonePosingwithaBigTruck
+SOMEONE_POSING_WITH_A_GUN|SomeonePosingwithaGun
+SOMEONE_POSING_WITH_A_MOTORCYCLE|SomeonePosingwithaMotorcycle
+SOMEONE_PROPOSING|SomeoneProposing
+SOMEONE_READING|SomeoneReading
+SOMEONE_RECEIVING_A_LARGE_CHECK|SomeoneReceivingaLargeCheck
+SOMEONE_RECEIVING_AN_AWARD|SomeoneReceivinganAward
+SOMEONE_SHOWING_OFF|SomeoneShowingOff
+SOMEONE_SITTING|SomeoneSitting
+SOMEONE_SLEEPING|SomeoneSleeping
+SOMEONE_SMILING|SomeoneSmiling
+SOMEONE_SPEAKING_ON_A_STAGE|SomeoneSpeakingonaStage
+SOMEONE_STANDING|SomeoneStanding
+SOMEONE_USING_A_COMPUTER|SomeoneUsingaComputer
+SOMEONE_WATCHING_TV|SomeoneWatchingTV
+SOMEONE_WHO_CLEARLY_HATES_PHOTOS|SomeoneWhoClearlyHatesPhotos
+SOMEONE_WITH_THEIR_EYES_SHUT|SomeoneWithTheirEyesShut
+SOMEONE_WORKING|SomeoneWorking
+SOMEONE_WORKING_ON_A_CAR|SomeoneWorkingonaCar
+SOMETHING_BLURRY|SomethingBlurry
+SOMETHING_BORING|SomethingBoring
+SOMETHING_HORRIBLE|SomethingHorrible
+SOMETHING_NICE|SomethingNice
+SOMETHING_OVEREXPOSED|SomethingOverexposed
+SOMETHING_RUDE|SomethingRude
+SOMETHING_SPOOKY|SomethingSpooky
+SOMETHING_STRANGE|SomethingStrange
+STRANGE_BLURRY_SHAPES|StrangeBlurryShapes
+TEENAGERS|Teenagers
+THANKSGIVING|Thanksgiving
+THE_OHIO_RIVER|theOhioRiver
+THE_SKY|theSky
+THREE_PEOPLE|ThreePeople
+TRICK_OR_TREATERS|Trick-or-Treaters
+TWO_CHILDREN_PLAYING|TwoChildrenPlaying
+TWO_PEOPLE|TwoPeople
+TWO_PEOPLE_WEARING_MATCHING_HALLOWEEN_COSTUMES|TwoPeopleWearingMatchingHalloweenCostumes
+WEDDING_GUESTS|WeddingGuests
+WELL_DRESSED_OLD_PEOPLE|WellDressedOldPeople
+WELL_DRESSED_PEOPLE|WellDressedPeople
+WILD_ANIMALS|WildAnimals
+WILD_BIRDS|WildBirds
+"#),
+    ("Postcard", "POSTCARD", "postcard", false, r#"
+ALASKA|Alaska
+ALCATRAZ|Alcatraz
+AMSTERDAM|Amsterdam
+AN_AFRICAN_SAFARI|anAfricanSafari
+ANTARCTICA|Antarctica
+ARGENTINA|Argentina
+ASIA|Asia
+ASPEN|Aspen
+ATHENS|Athens
+ATLANTA|Atlanta
+AUSTRALIA|Australia
+AUSTRIA|Austria
+AYERS_ROCK|AyersRock
+BALI|Bali
+BARCELONA|Barcelona
+BATON_ROUGE|BatonRouge
+BEACON_HILL|BeaconHill
+BEIJING|Beijing
+BERLIN|Berlin
+BERMUDA|Bermuda
+BIG_SUR|BigSur
+BOSTON|Boston
+BRAZIL|Brazil
+BROOKLYN|Brooklyn
+BUCKINGHAM_PALACE|BuckinghamPalace
+BUENOS_AIRES|BuenosAires
+CAIRO|Cairo
+CALCUTTA|Calcutta
+CALIFORNIA|California
+CAMBODIA|Cambodia
+CANADA|Canada
+CAPE_CANAVERAL|CapeCanaveral
+CAPE_COD|CapeCod
+CARNEGIE_HALL|CarnegieHall
+CHICAGO|Chicago
+CHINA|China
+CLEVELAND|Cleveland
+COLONIAL_WILLIAMSBURG|ColonialWilliamsburg
+COLORADO|Colorado
+CONEY_ISLAND|ConeyIsland
+COPENHAGEN|Copenhagen
+COSTA_RICA|CostaRica
+CUMBERLAND_FALLS|CumberlandFalls
+CYPRUS|Cyprus
+CZECH_REPUBLIC|CzechRepublic
+CZECHOSLOVAKIA|Czechoslovakia
+DALLAS|Dallas
+DEATH_VALLEY|DeathValley
+DUBLIN|Dublin
+EASTER_ISLAND|EasterIsland
+EDINBURGH|Edinburgh
+EGYPT|Egypt
+EL_CAPITAN|ElCapitan
+ELLIS_ISLAND|EllisIsland
+ENGLAND|England
+EUROPE|Europe
+FANEUIL_HALL|FaneuilHall
+FINLAND|Finland
+FLORENCE|Florence
+FLORIDA|Florida
+FORT_INDEPENDENCE|FortIndependence
+FORT_SUMTER|FortSumter
+FRANCE|France
+GALLERIA_DELL_ACCADEMIA|GalleriadellAccademia
+GERMANY|Germany
+GETTYSBURG|Gettysburg
+GIBRALTAR|Gibraltar
+GLEN_CANYON|GlenCanyon
+GOLDEN_GATE_PARK|GoldenGatePark
+GREAT_BARRIER_REEF|GreatBarrierReef
+GREECE|Greece
+GRIFFITH_OBSERVATORY|GriffithObservatory
+HA_LONG_BAY|HaLongBay
+HAITI|Haiti
+HANOI|Hanoi
+HAWAII|Hawaii
+HO_CHI_MINH_CITY|HoChiMinhCity
+HOLLYWOOD|Hollywood
+HONG_KONG|HongKong
+HONOLULU|Honolulu
+ICELAND|Iceland
+ILLINOIS|Illinois
+INDIA|India
+INDIANA|Indiana
+INDONESIA|Indonesia
+IRELAND|Ireland
+ISTANBUL|Istanbul
+ITALY|Italy
+JAMAICA|Jamaica
+JAMESTOWN|Jamestown
+JAPAN|Japan
+JERUSALEM|Jerusalem
+JOSHUA_TREE_NATIONAL_PARK|JoshuaTreeNationalPark
+KENYA|Kenya
+KEY_WEST|KeyWest
+KILLARNEY|Killarney
+KINGSMOUTH_ISLAND|KingsmouthIsland
+LAKE_BAIKAL|LakeBaikal
+LAKE_COMO|LakeComo
+LAKE_GARDA|LakeGarda
+LAKE_LUCERNE|LakeLucerne
+LAKE_MEAD|LakeMead
+LAKE_PLACID|LakePlacid
+LAKE_SUPERIOR|LakeSuperior
+LAKE_TAHOE|LakeTahoe
+LAKE_TITICACA|LakeTiticaca
+LAND_BETWEEN_THE_LAKES|LandBetweentheLakes
+LAPLAND|Lapland
+LAS_VEGAS|LasVegas
+LISBON|Lisbon
+LOCH_NESS|LochNess
+LONDON|London
+LOS_ANGELES|LosAngeles
+LOUISIANA|Louisiana
+MACHU_PICCHU|MachuPicchu
+MADRID|Madrid
+MALAYSIA|Malaysia
+MALDIVES|Maldives
+MALIBU|Malibu
+MALTA|Malta
+MANHATTAN|Manhattan
+MARENGO_CAVE|MarengoCave
+MARTHAS_VINEYARD|MarthasVineyard
+MASSACHUSETTS|Massachusetts
+MAUI|Maui
+MEMPHIS|Memphis
+MESA_VERDE|MesaVerde
+MEXICO|Mexico
+MIAMI|Miami
+MIAMI_BEACH|MiamiBeach
+MILWAUKEE|Milwaukee
+MINNESOTA|Minnesota
+MISSOURI|Missouri
+MONACO|Monaco
+MONGOLIA|Mongolia
+MONROE_LAKE|MonroeLake
+MONROEVILLE|Monroeville
+MONT_BLANC|MontBlanc
+MONT_SANT_MICHEL|MontSaintMichel
+MONTANA|Montana
+MONTICELLO|Monticello
+MONTREAL|Montreal
+MONTSERRAT|Montserrat
+MONUMENT_VALLEY|MonumentValley
+MOROCCO|Morocco
+MOSCOW|Moscow
+MOUNT_EVERST|MountEverest
+MOUNT_FUJI|MountFuji
+MOUNT_KILIMANJARO|MountKilimanjaro
+MOUNT_MCKINLEY|MountMcKinley
+MOUNT_OLYMPUS|MountOlympus
+MOUNT_RAINIER|MountRainier
+MOUNT_RUSHMORE|MountRushmore
+MOUNT_VERNON|MountVernon
+MOUNT_WILLIAMSON|MountWilliamson
+MOUNTAIN_LION_PICTURES_STUDIO|MountainLionPicturesStudio
+MY_OLD_KENTUCKY_HOME_PARK|MyOldKentuckyHomePark
+NASHVILLE|Nashville
+NEUSCHWANSTEIN_CASTLE|NeuschwansteinCastle
+NEW_ORLEANS|NewOrleans
+NEW_YORK|NewYork
+NEW_ZEALAND|NewZealand
+NEWCASTLE|Newcastle
+NEWGRANGE|Newgrange
+NIAGARA_FALLS|NiagaraFalls
+NORWAY|Norway
+OHIO|Ohio
+OKLAHOMA|Oklahoma
+PARIS|Paris
+PEARL_HARBOR|PearlHarbor
+PETRA|Petra
+PHILADELPHIA|Philadelphia
+PISA|Pisa
+POMPEII|Pompeii
+PORTUGAL|Portugal
+PRAGUE|Prague
+PUERTO_RICO|PuertoRico
+QUEBEC|Quebec
+RALEIGH|Raleigh
+RED_ROCK_CANYON|RedRockCanyon
+RICHMOND|Richmond
+RIO_DE_JANEIRO|RiodeJaneiro
+ROME|Rome
+ROSWELL|Roswell
+ROUTE_66|Route66
+RUSSIA|Russia
+SAINT_PETERSBURG|SaintPetersburg
+SALEM|Salem
+SAN_DIEGO|SanDiego
+SAN_FRANCISCO|SanFrancisco
+SANTA_CATALINA_ISLAND|SantaCatalinaIsland
+SAUDI_ARABIA|SaudiArabia
+SCOTLAND|Scotland
+SEATTLE|Seattle
+SEDONA|Sedona
+SEOUL|Seoul
+SHANGHAI|Shanghai
+SIERRA_NEVADA|SierraNevada
+SINGAPORE|Singapore
+SOUTH_AFRICA|SouthAfrica
+SOUTH_AMERICA|SouthAmerica
+SOUTH_KOREA|SouthKorea
+SPAIN|Spain
+SPIFFO_WORLD|SpiffoWorld
+STONEHENGE|Stonehenge
+SWEDEN|Sweden
+SWITZERLAND|Switzerland
+SYDNEY|Sydney
+TAIWAN|Taiwan
+TANZANIA|Tanzania
+TENNESSEE|Tennessee
+TEXAS|Texas
+THAILAND|Thailand
+THE_ALAMO|theAlamo
+THE_ALPS|theAlps
+THE_AMAZON|theAmazon
+THE_AMERICAN_GUN_MUSEUM|theAmericanGunMuseum
+THE_AMERICAN_HISTORY_MUSEUM|theAmericanHistoryMuseum
+THE_AMERICAN_MEDIA_MUSEUM|theAmericanMediaMuseum
+THE_AMERICAN_MUSIC_HALL_OF_FAME|theAmericanMusicHallofFame
+THE_AMERICAN_WWII_MUSEUM|theAmericanWWIIMuseum
+THE_ANDES|theAndes
+THE_APPALACHIAN_TRAIL|theAppalachianTrail
+THE_APPALACHIANS|theAppalachians
+THE_AUSTIN_PARKER_MANSION|theAustinParkerMansion
+THE_AUSTRALIAN_OUTBACK|theAustralianOutback
+THE_BAHAMAS|theBahamas
+THE_BRITISH_MUSEUM|theBritishMuseum
+THE_BRONX|theBronx
+THE_CALIFORNIA_SCIENCE_MUSEUM|theCaliforniaScienceMuseum
+THE_CARIBBEAN|theCaribbean
+THE_CHEVALIER_MUSEUM|theChevalierMuseum
+THE_CINQUE_TERRE|theCinqueTerre
+THE_COLOSSEUM|theColosseum
+THE_DEAD_SEA|theDeadSea
+THE_EMPIRE_STATE_BUILDING|theEmpireStateBuilding
+THE_EVERGLADES|theEverglades
+THE_FORBIDDEN_CITY|theForbiddenCity
+THE_FRANKIE_MONRO_MUSEUM|theFrankieMonroMuseum
+THE_GALAPAGOS_ISLANDS|theGalapagosIslands
+THE_GRAND_CANYON|theGrandCanyon
+THE_GREAT_SMOKY_MOUNTAINS|theGreatSmokyMountains
+THE_GREAT_WALL_OF_CHINA|theGreatWallofChina
+THE_HAGIA_SOPHIA|theHagiaSophia
+THE_HANK_GILMAN_MUSEUM|theHankGilmanMuseum
+THE_HIMALAYAS|theHimalayas
+THE_HOOVER_DAM|theHooverDam
+THE_KLAMATH_MOUNTAINS|theKlamathMountains
+THE_LINCOLN_MEMORIAL|theLincolnMemorial
+THE_LOUVRE|theLouvre
+THE_MATTERHORN|theMatterhorn
+THE_MODERN_ART_MUSEUM|theModernArtMuseum
+THE_MOJAVE|theMojave
+THE_NATIONAL_AIR_AND_SPACE_MUSEUM|theNationalAirandSpaceMuseum
+THE_NATIONAL_ART_GALLERY|theNationalArtGallery
+THE_NATIONAL_BASEBALL_MUSEUM|theNationalBaseballMuseum
+THE_NATIONAL_BASKETBALL_MUSEUM|theNationalBasketballMuseum
+THE_NATIONAL_CAR_MUSEUM|theNationalCarMuseum
+THE_NATIONAL_FOOTBALL_MUSEUM|theNationalFootballMuseum
+THE_NATIONAL_NATURAL_HISTORY_MUSEUM|theNationalNaturalHistoryMuseum
+THE_NORTH_POLE|theNorthPole
+THE_OSCC_HALL_OF_FAME|theOSCCHallofFame
+THE_PACIFIC_COAST_HIGHWAY|thePacificCoastHighway
+THE_PALACE_OF_VERSAILLES|thePalaceofVersailles
+THE_PYRAMIDS_AT_GIZA|thePyramidsatGiza
+THE_RED_SEA|theRedSea
+THE_RMS_QUEEN_MARY|theRMSQueenMary
+THE_ROCKIES|theRockies
+THE_SOVIET_UNION|theSovietUnion
+THE_STATUE_OF_LIBERTY|theStatueofLiberty
+THE_TAJ_MAHAL|theTajMahal
+THE_UFFIZI|theUffizi
+THE_US_CAPITOL|theUSCapitol
+THE_VIRGINIA_PATTERSON_MUSEUM|theVirginiaPattersonMuseum
+THE_WASHINGTON_MONUMENT|theWashingtonMonument
+THE_WHITE_HOUSE|theWhiteHouse
+THE_ZOCALO|theZocalo
+TIBET|Tibet
+TIJUANA|Tijuana
+TIMES_SQUARE|TimesSquare
+TOKYO|Tokyo
+TORONTO|Toronto
+TURKEY|Turkey
+UKRAINE|Ukraine
+URUGUAY|Uruguay
+VALLEY_FORGE|ValleyForge
+VANCOUVER|Vancouver
+VATICAN_CITY|VaticanCity
+VENICE|Venice
+VENICE_BEACH|VeniceBeach
+VICTORIA_FALLS|VictoriaFalls
+VIETNAM|Vietnam
+VIRGINIA|Virginia
+WASHINGTON_DC|WashingtonDC
+WEST_VIRGINIA|WestVirginia
+WISCONSIN|Wisconsin
+YELLOWSTONE|Yellowstone
+YOSEMITE|Yosemite
+YUGOSLAVIA|Yugoslavia
+ZION_NATIONAL_PARK|ZionNationalPark
+"#),
+    ("RpgManual", "RPG_MANUAL", "rpg_magazine", false, r#"
+ADVENTURE_MANAGER_IMAGINATION_RULEBOOK|AdventureManagerImaginationRulebook
+ADVERSARY_COMPENDIUM|AdversaryCompendium
+CRATER_WORLD|CraterWorld
+CREATURE_DIRECTORY|CreatureDirectory
+DAMSELS_DANGERS|DamselsDangers
+FANTASIES_OF_POWER|FantasiesofPower
+JOHN_SPIRAL|JohnSpiral
+LEGENDS_OF_IRONSAND_BOG|LegendsofIronsandBog
+LOOT_LORDS|LootLords
+METALSPEAR_600_K|Metalspear600K
+PLANET_MASTERS|PlanetMasters
+PLANET_MASTERS_ALIENS_REFERENCE|PlanetMastersAliensReference
+RECORD_SHEETS_FOR_ENCHANTMENTS_AND_BATTLE|RecordSheetsforEnchantmentsAndBattle
+SWORDS_FIREBALLS|SwordsFireballs
+TRIALS_OF_TANGLEWOOD|TrialsofTanglewood
+VAMPIRE_HACKERS|VampireHackers
+"#),
+    ("SeasonRecipe", "SEASON_RECIPE", "season_recipe", false, r#"
+BARLEY_GROWING_SEASON|Barley Growing Season
+BASIL_GROWING_SEASON|Basil Growing Season
+BELL_PEPPER_GROWING_SEASON|Bell Pepper Growing Season
+BLACK_SAGE_GROWING_SEASON|Black Sage Growing Season
+BROADLEAF_PLANTAIN_GROWING_SEASON|Broadleaf Plantain Growing Season
+BROCCOLI_GROWING_SEASON|Broccoli Growing Season
+CABBAGE_GROWING_SEASON|Cabbage Growing Season
+CARROT_GROWING_SEASON|Carrot Growing Season
+CAULIFLOWER_GROWING_SEASON|Cauliflower Growing Season
+CHAMOMILE_GROWING_SEASON|Chamomile Growing Season
+CHIVES_GROWING_SEASON|Chives Growing Season
+CILANTRO_GROWING_SEASON|Cilantro Growing Season
+COMFREY_GROWING_SEASON|Comfrey Growing Season
+COMMON_MALLOW_GROWING_SEASON|Common Mallow Growing Season
+CORN_GROWING_SEASON|Corn Growing Season
+CUCUMBER_GROWING_SEASON|Cucumber Growing Season
+FLAX_GROWING_SEASON|Flax Growing Season
+GARLIC_GROWING_SEASON|Garlic Growing Season
+GREEN_PEA_GROWING_SEASON|Green Pea Growing Season
+HABANERO_GROWING_SEASON|Habanero Growing Season
+HEMP_GROWING_SEASON|Hemp Growing Season
+HOPS_GROWING_SEASON|Hops Growing Season
+JALAPENO_GROWING_SEASON|Jalapeno Growing Season
+KALE_GROWING_SEASON|Kale Growing Season
+LAVENDER_GROWING_SEASON|Lavender Growing Season
+LEEK_GROWING_SEASON|Leek Growing Season
+LEMONGRASS_GROWING_SEASON|Lemongrass Growing Season
+LETTUCE_GROWING_SEASON|Lettuce Growing Season
+MARIGOLD_GROWING_SEASON|Marigold Growing Season
+MINT_GROWING_SEASON|Mint Growing Season
+ONION_GROWING_SEASON|Onion Growing Season
+OREGANO_GROWING_SEASON|Oregano Growing Season
+PARSLEY_GROWING_SEASON|Parsley Growing Season
+POPPY_GROWING_SEASON|Poppy Growing Season
+POTATO_GROWING_SEASON|Potato Growing Season
+PUMPKIN_GROWING_SEASON|Pumpkin Growing Season
+RADISH_GROWING_SEASON|Radish Growing Season
+ROSEMARY_GROWING_SEASON|Rosemary Growing Season
+ROSE_GROWING_SEASON|Rose Growing Season
+RYE_GROWING_SEASON|Rye Growing Season
+SAGE_GROWING_SEASON|Sage Growing Season
+SOYBEAN_GROWING_SEASON|Soybean Growing Season
+SPINACH_GROWING_SEASON|Spinach Growing Season
+STRAWBERRY_GROWING_SEASON|Strawberry Growing Season
+SUGAR_BEET_GROWING_SEASON|Sugar Beet Growing Season
+SUNFLOWER_GROWING_SEASON|Sunflower Growing Season
+SWEET_POTATO_GROWING_SEASON|Sweet Potato Growing Season
+THYME_GROWING_SEASON|Thyme Growing Season
+TOBACCO_GROWING_SEASON|Tobacco Growing Season
+TOMATO_GROWING_SEASON|Tomato Growing Season
+TURNIP_GROWING_SEASON|Turnip Growing Season
+WATERMELON_GROWING_SEASON|Watermelon Growing Season
+WHEAT_GROWING_SEASON|Wheat Growing Season
+WILD_GARLIC_GROWING_SEASON|Wild Garlic Growing Season
+ZUCCHINI_GROWING_SEASON|Zucchini Growing Season
+"#),
+    ("SoundKey", "SOUND_KEY", "sound_key", false, r#"
+    ACOUSTIC_GUITAR_BREAK|AcousticGuitarBreak
+    ACOUSTIC_GUITAR_DROP|AcousticGuitarDrop
+    ACOUSTIC_GUITAR_EQUIP|AcousticGuitarEquip
+    ACOUSTIC_GUITAR_HIT|AcousticGuitarHit
+    ACOUSTIC_GUITAR_SWING|AcousticGuitarSwing
+    ACOUSTIC_GUITAR_UNEQUIP|AcousticGuitarUnEquip
+    ADD_BAIT_TO_FISHING_LINE|AddBaitToFishingLine
+    ADD_BARRICADE_METAL|AddBarricadeMetal
+    ADD_CIGARETTE|AddCigarette
+    ADD_DRY_ITEM_IN_BEVERAGE|AddDryItemInBeverage
+    ADD_FOOD_LARGE|AddFoodLarge
+    ADD_FOOD_MEDIUM|AddFoodMedium
+    ADD_FOOD_SMALL|AddFoodSmall
+    ADD_ITEM_IN_BEVERAGE|AddItemInBeverage
+    ADD_ITEM_IN_RECIPE|AddItemInRecipe
+    ADD_WET_ITEM_IN_BEVERAGE|AddWetItemInBeverage
+    AEROSOL_BOMB_EQUIP|AerosolBombEquip
+    AEROSOL_BOMB_EXPLODE|AerosolBombExplode
+    AEROSOL_BOMB_THROW|AerosolBombThrow
+    AEROSOL_BOMB_UNEQUIP|AerosolBombUnEquip
+    ALARM_CLOCK_RINGING_LOOP|AlarmClockRingingLoop
+    ANIMAL_BONE_BREAK|AnimalBoneBreak
+    ANIMAL_BONE_DROP|AnimalBoneDrop
+    ANIMAL_BONE_EQUIP|AnimalBoneEquip
+    ANIMAL_BONE_HIT|AnimalBoneHit
+    ANIMAL_BONE_SWING|AnimalBoneSwing
+    ANIMAL_BONE_UNEQUIP|AnimalBoneUnEquip
+    ANIMAL_FEEDER_ADD_FEED|AnimalFeederAddFeed
+    ANIMAL_FEEDER_ADD_WATER|AnimalFeederAddWater
+    ANIMAL_FEEDER_EMPTY_WATER|AnimalFeederEmptyWater
+    ANIMAL_FOLEY_BABY_RABBIT_BODY_FALL|AnimalFoleyBabyRabbitBodyFall
+    ANIMAL_FOLEY_BABY_RACCOON_BODYFALL|AnimalFoleyBabyRaccoonBodyfall
+    ANIMAL_FOLEY_BOAR_BODYFALL|AnimalFoleyBoarBodyfall
+    ANIMAL_FOLEY_BUCK_BODYFALL|AnimalFoleyBuckBodyfall
+    ANIMAL_FOLEY_BULL_BODYFALL|AnimalFoleyBullBodyfall
+    ANIMAL_FOLEY_CALF_BODYFALL|AnimalFoleyCalfBodyfall
+    ANIMAL_FOLEY_CHICKEN_DEATH|AnimalFoleyChickenDeath
+    ANIMAL_FOLEY_CHICKEN_FIGHT|AnimalFoleyChickenFight
+    ANIMAL_FOLEY_CHICKEN_PAIN|AnimalFoleyChickenPain
+    ANIMAL_FOLEY_COW_BODYFALL|AnimalFoleyCowBodyfall
+    ANIMAL_FOLEY_DOE_BODYFALL|AnimalFoleyDoeBodyfall
+    ANIMAL_FOLEY_EAT_GRASS|AnimalFoleyEatGrass
+    ANIMAL_FOLEY_FAWN_BODYFALL|AnimalFoleyFawnBodyfall
+    ANIMAL_FOLEY_FEED_FROM_MOTHER|AnimalFoleyFeedFromMother
+    ANIMAL_FOLEY_LAMB_BODYFALL|AnimalFoleyLambBodyfall
+    ANIMAL_FOLEY_PIGLET_BODYFALL|AnimalFoleyPigletBodyfall
+    ANIMAL_FOLEY_RABBIT_BODY_FALL|AnimalFoleyRabbitBodyFall
+    ANIMAL_FOLEY_RACCOON_BODYFALL|AnimalFoleyRaccoonBodyfall
+    ANIMAL_FOLEY_SHEAR_SHEEP_ELECTRIC|AnimalFoleyShearSheepElectric
+    ANIMAL_FOLEY_SHEAR_SHEEP_MANUAL|AnimalFoleyShearSheepManual
+    ANIMAL_FOLEY_SHEEP_BODYFALL|AnimalFoleySheepBodyfall
+    ANIMAL_FOLEY_SOW_BODYFALL|AnimalFoleySowBodyfall
+    ANIMAL_FOLEY_TURKEY_GROOMING|AnimalFoleyTurkeyGrooming
+    ANIMAL_FOLEY_TURKEY_SCRATCHING|AnimalFoleyTurkeyScratching
+    ANIMAL_FOOTSTEPS_BABY_RABBIT_RUN|AnimalFootstepsBabyRabbitRun
+    ANIMAL_FOOTSTEPS_BABY_RABBIT_WALK|AnimalFootstepsBabyRabbitWalk
+    ANIMAL_FOOTSTEPS_BABY_RACCOON_RUN|AnimalFootstepsBabyRaccoonRun
+    ANIMAL_FOOTSTEPS_BABY_RACCOON_WALK_BACK|AnimalFootstepsBabyRaccoonWalkBack
+    ANIMAL_FOOTSTEPS_BABY_RACCOON_WALK_FRONT|AnimalFootstepsBabyRaccoonWalkFront
+    ANIMAL_FOOTSTEPS_BOAR_RUN|AnimalFootstepsBoarRun
+    ANIMAL_FOOTSTEPS_BOAR_WALK_BACK|AnimalFootstepsBoarWalkBack
+    ANIMAL_FOOTSTEPS_BOAR_WALK_FRONT|AnimalFootstepsBoarWalkFront
+    ANIMAL_FOOTSTEPS_BUCK_RUN|AnimalFootstepsBuckRun
+    ANIMAL_FOOTSTEPS_BUCK_WALK_BACK|AnimalFootstepsBuckWalkBack
+    ANIMAL_FOOTSTEPS_BUCK_WALK_FRONT|AnimalFootstepsBuckWalkFront
+    ANIMAL_FOOTSTEPS_BULL_RUN|AnimalFootstepsBullRun
+    ANIMAL_FOOTSTEPS_BULL_WALK_BACK|AnimalFootstepsBullWalkBack
+    ANIMAL_FOOTSTEPS_BULL_WALK_FRONT|AnimalFootstepsBullWalkFront
+    ANIMAL_FOOTSTEPS_CALF_RUN|AnimalFootstepsCalfRun
+    ANIMAL_FOOTSTEPS_CALF_WALK_BACK|AnimalFootstepsCalfWalkBack
+    ANIMAL_FOOTSTEPS_CALF_WALK_FRONT|AnimalFootstepsCalfWalkFront
+    ANIMAL_FOOTSTEPS_CHICK_RUN|AnimalFootstepsChickRun
+    ANIMAL_FOOTSTEPS_CHICK_WALK|AnimalFootstepsChickWalk
+    ANIMAL_FOOTSTEPS_CHICKEN_RUN|AnimalFootstepsChickenRun
+    ANIMAL_FOOTSTEPS_CHICKEN_WALK|AnimalFootstepsChickenWalk
+    ANIMAL_FOOTSTEPS_COW_RUN|AnimalFootstepsCowRun
+    ANIMAL_FOOTSTEPS_COW_WALK_BACK|AnimalFootstepsCowWalkBack
+    ANIMAL_FOOTSTEPS_COW_WALK_FRONT|AnimalFootstepsCowWalkFront
+    ANIMAL_FOOTSTEPS_DOE_RUN|AnimalFootstepsDoeRun
+    ANIMAL_FOOTSTEPS_DOE_WALK_BACK|AnimalFootstepsDoeWalkBack
+    ANIMAL_FOOTSTEPS_DOE_WALK_FRONT|AnimalFootstepsDoeWalkFront
+    ANIMAL_FOOTSTEPS_FAWN_RUN|AnimalFootstepsFawnRun
+    ANIMAL_FOOTSTEPS_FAWN_WALK_BACK|AnimalFootstepsFawnWalkBack
+    ANIMAL_FOOTSTEPS_FAWN_WALK_FRONT|AnimalFootstepsFawnWalkFront
+    ANIMAL_FOOTSTEPS_LAMB_RUN|AnimalFootstepsLambRun
+    ANIMAL_FOOTSTEPS_LAMB_WALK_BACK|AnimalFootstepsLambWalkBack
+    ANIMAL_FOOTSTEPS_LAMB_WALK_FRONT|AnimalFootstepsLambWalkFront
+    ANIMAL_FOOTSTEPS_MOUSE_RUN|AnimalFootstepsMouseRun
+    ANIMAL_FOOTSTEPS_MOUSE_WALK|AnimalFootstepsMouseWalk
+    ANIMAL_FOOTSTEPS_PIGLET_RUN|AnimalFootstepsPigletRun
+    ANIMAL_FOOTSTEPS_PIGLET_WALK_BACK|AnimalFootstepsPigletWalkBack
+    ANIMAL_FOOTSTEPS_PIGLET_WALK_FRONT|AnimalFootstepsPigletWalkFront
+    ANIMAL_FOOTSTEPS_RABBIT_RUN|AnimalFootstepsRabbitRun
+    ANIMAL_FOOTSTEPS_RABBIT_WALK|AnimalFootstepsRabbitWalk
+    ANIMAL_FOOTSTEPS_RACCOON_RUN|AnimalFootstepsRaccoonRun
+    ANIMAL_FOOTSTEPS_RACCOON_WALK_BACK|AnimalFootstepsRaccoonWalkBack
+    ANIMAL_FOOTSTEPS_RACCOON_WALK_FRONT|AnimalFootstepsRaccoonWalkFront
+    ANIMAL_FOOTSTEPS_RAT_RUN|AnimalFootstepsRatRun
+    ANIMAL_FOOTSTEPS_RAT_WALK|AnimalFootstepsRatWalk
+    ANIMAL_FOOTSTEPS_SHEEP_RUN|AnimalFootstepsSheepRun
+    ANIMAL_FOOTSTEPS_SHEEP_WALK_BACK|AnimalFootstepsSheepWalkBack
+    ANIMAL_FOOTSTEPS_SHEEP_WALK_FRONT|AnimalFootstepsSheepWalkFront
+    ANIMAL_FOOTSTEPS_SOW_RUN|AnimalFootstepsSowRun
+    ANIMAL_FOOTSTEPS_SOW_WALK_BACK|AnimalFootstepsSowWalkBack
+    ANIMAL_FOOTSTEPS_SOW_WALK_FRONT|AnimalFootstepsSowWalkFront
+    ANIMAL_FOOTSTEPS_TURKEY_POULT_RUN|AnimalFootstepsTurkeyPoultRun
+    ANIMAL_FOOTSTEPS_TURKEY_POULT_WALK|AnimalFootstepsTurkeyPoultWalk
+    ANIMAL_FOOTSTEPS_TURKEY_RUN|AnimalFootstepsTurkeyRun
+    ANIMAL_FOOTSTEPS_TURKEY_WALK|AnimalFootstepsTurkeyWalk
+    ANIMAL_IN_METAL_TRAP|AnimalInMetalTrap
+    ANIMAL_IN_WOOD_TRAP|AnimalInWoodTrap
+    ANIMAL_RAT_SCUTTLE_CEILING|AnimalRatScuttleCeiling
+    ANIMAL_RAT_SCUTTLE_CUPBOARD|AnimalRatScuttleCupboard
+    ANIMAL_RAT_SCUTTLE_WALL|AnimalRatScuttleWall
+    ANIMAL_THUMP_CHAINLINK_FENCE|AnimalThumpChainlinkFence
+    ANIMAL_THUMP_GENERIC|AnimalThumpGeneric
+    ANIMAL_THUMP_METAL|AnimalThumpMetal
+    ANIMAL_THUMP_METAL_POLE_GATE|AnimalThumpMetalPoleGate
+    ANIMAL_VOICE_BABY_RABBIT_DEATH|AnimalVoiceBabyRabbitDeath
+    ANIMAL_VOICE_BABY_RABBIT_IDLE|AnimalVoiceBabyRabbitIdle
+    ANIMAL_VOICE_BABY_RABBIT_PAIN|AnimalVoiceBabyRabbitPain
+    ANIMAL_VOICE_BABY_RABBIT_STRESSED|AnimalVoiceBabyRabbitStressed
+    ANIMAL_VOICE_BABY_RACCOON_DEATH|AnimalVoiceBabyRaccoonDeath
+    ANIMAL_VOICE_BABY_RACCOON_IDLE|AnimalVoiceBabyRaccoonIdle
+    ANIMAL_VOICE_BABY_RACCOON_PAIN|AnimalVoiceBabyRaccoonPain
+    ANIMAL_VOICE_BABY_RACCOON_STRESSED|AnimalVoiceBabyRaccoonStressed
+    ANIMAL_VOICE_BOAR_DEATH|AnimalVoiceBoarDeath
+    ANIMAL_VOICE_BOAR_IDLE|AnimalVoiceBoarIdle
+    ANIMAL_VOICE_BOAR_PAIN|AnimalVoiceBoarPain
+    ANIMAL_VOICE_BOAR_STRESSED|AnimalVoiceBoarStressed
+    ANIMAL_VOICE_BUCK_DEATH|AnimalVoiceBuckDeath
+    ANIMAL_VOICE_BUCK_IDLE|AnimalVoiceBuckIdle
+    ANIMAL_VOICE_BUCK_PAIN|AnimalVoiceBuckPain
+    ANIMAL_VOICE_BUCK_STRESSED|AnimalVoiceBuckStressed
+    ANIMAL_VOICE_BULL_ATTACK|AnimalVoiceBullAttack
+    ANIMAL_VOICE_BULL_DEATH|AnimalVoiceBullDeath
+    ANIMAL_VOICE_BULL_IDLE|AnimalVoiceBullIdle
+    ANIMAL_VOICE_BULL_PAIN|AnimalVoiceBullPain
+    ANIMAL_VOICE_BULL_STRESSED|AnimalVoiceBullStressed
+    ANIMAL_VOICE_CALF_DEATH|AnimalVoiceCalfDeath
+    ANIMAL_VOICE_CALF_IDLE|AnimalVoiceCalfIdle
+    ANIMAL_VOICE_CALF_PAIN|AnimalVoiceCalfPain
+    ANIMAL_VOICE_CALF_STRESSED|AnimalVoiceCalfStressed
+    ANIMAL_VOICE_CHICKEN_DEATH|AnimalVoiceChickenDeath
+    ANIMAL_VOICE_CHICKEN_FIGHT|AnimalVoiceChickenFight
+    ANIMAL_VOICE_CHICKEN_IDLE_FLY|AnimalVoiceChickenIdleFly
+    ANIMAL_VOICE_CHICKEN_IDLE_PECK|AnimalVoiceChickenIdlePeck
+    ANIMAL_VOICE_CHICKEN_IDLE_WALK|AnimalVoiceChickenIdleWalk
+    ANIMAL_VOICE_CHICKEN_PAIN|AnimalVoiceChickenPain
+    ANIMAL_VOICE_CHICKEN_STRESSED|AnimalVoiceChickenStressed
+    ANIMAL_VOICE_CHICK_DEATH|AnimalVoiceChickDeath
+    ANIMAL_VOICE_CHICK_IDLE|AnimalVoiceChickIdle
+    ANIMAL_VOICE_CHICK_PAIN|AnimalVoiceChickPain
+    ANIMAL_VOICE_CHICK_STRESSED|AnimalVoiceChickStressed
+    ANIMAL_VOICE_COW_DEATH|AnimalVoiceCowDeath
+    ANIMAL_VOICE_COW_IDLE|AnimalVoiceCowIdle
+    ANIMAL_VOICE_COW_PAIN|AnimalVoiceCowPain
+    ANIMAL_VOICE_COW_STRESSED|AnimalVoiceCowStressed
+    ANIMAL_VOICE_DOE_DEATH|AnimalVoiceDoeDeath
+    ANIMAL_VOICE_DOE_IDLE|AnimalVoiceDoeIdle
+    ANIMAL_VOICE_DOE_PAIN|AnimalVoiceDoePain
+    ANIMAL_VOICE_DOE_STRESSED|AnimalVoiceDoeStressed
+    ANIMAL_VOICE_FAWN_DEATH|AnimalVoiceFawnDeath
+    ANIMAL_VOICE_FAWN_IDLE|AnimalVoiceFawnIdle
+    ANIMAL_VOICE_FAWN_PAIN|AnimalVoiceFawnPain
+    ANIMAL_VOICE_FAWN_STRESSED|AnimalVoiceFawnStressed
+    ANIMAL_VOICE_LAMB_DEATH|AnimalVoiceLambDeath
+    ANIMAL_VOICE_LAMB_IDLE|AnimalVoiceLambIdle
+    ANIMAL_VOICE_LAMB_PAIN|AnimalVoiceLambPain
+    ANIMAL_VOICE_LAMB_STRESSED|AnimalVoiceLambStressed
+    ANIMAL_VOICE_MOUSE_DEATH|AnimalVoiceMouseDeath
+    ANIMAL_VOICE_MOUSE_IDLE|AnimalVoiceMouseIdle
+    ANIMAL_VOICE_MOUSE_PAIN|AnimalVoiceMousePain
+    ANIMAL_VOICE_MOUSE_STRESSED|AnimalVoiceMouseStressed
+    ANIMAL_VOICE_PIGLET_DEATH|AnimalVoicePigletDeath
+    ANIMAL_VOICE_PIGLET_IDLE|AnimalVoicePigletIdle
+    ANIMAL_VOICE_PIGLET_PAIN|AnimalVoicePigletPain
+    ANIMAL_VOICE_PIGLET_STRESSED|AnimalVoicePigletStressed
+    ANIMAL_VOICE_RABBIT_DEATH|AnimalVoiceRabbitDeath
+    ANIMAL_VOICE_RABBIT_IDLE|AnimalVoiceRabbitIdle
+    ANIMAL_VOICE_RABBIT_PAIN|AnimalVoiceRabbitPain
+    ANIMAL_VOICE_RABBIT_STRESSED|AnimalVoiceRabbitStressed
+    ANIMAL_VOICE_RACCOON_DEATH|AnimalVoiceRaccoonDeath
+    ANIMAL_VOICE_RACCOON_IDLE|AnimalVoiceRaccoonIdle
+    ANIMAL_VOICE_RACCOON_PAIN|AnimalVoiceRaccoonPain
+    ANIMAL_VOICE_RACCOON_STRESSED|AnimalVoiceRaccoonStressed
+    ANIMAL_VOICE_RAT_DEATH|AnimalVoiceRatDeath
+    ANIMAL_VOICE_RAT_IDLE|AnimalVoiceRatIdle
+    ANIMAL_VOICE_RAT_PAIN|AnimalVoiceRatPain
+    ANIMAL_VOICE_RAT_STRESSED|AnimalVoiceRatStressed
+    ANIMAL_VOICE_SHEEP_DEATH|AnimalVoiceSheepDeath
+    ANIMAL_VOICE_SHEEP_IDLE|AnimalVoiceSheepIdle
+    ANIMAL_VOICE_SHEEP_PAIN|AnimalVoiceSheepPain
+    ANIMAL_VOICE_SHEEP_STRESSED|AnimalVoiceSheepStressed
+    ANIMAL_VOICE_SOW_DEATH|AnimalVoiceSowDeath
+    ANIMAL_VOICE_SOW_IDLE|AnimalVoiceSowIdle
+    ANIMAL_VOICE_SOW_PAIN|AnimalVoiceSowPain
+    ANIMAL_VOICE_SOW_STRESSED|AnimalVoiceSowStressed
+    ANIMAL_VOICE_TURKEY_DEATH|AnimalVoiceTurkeyDeath
+    ANIMAL_VOICE_TURKEY_FIGHT|AnimalVoiceTurkeyFight
+    ANIMAL_VOICE_TURKEY_IDLE_FLY|AnimalVoiceTurkeyIdleFly
+    ANIMAL_VOICE_TURKEY_IDLE_WALK|AnimalVoiceTurkeyIdleWalk
+    ANIMAL_VOICE_TURKEY_PAIN|AnimalVoiceTurkeyPain
+    ANIMAL_VOICE_TURKEY_POULT_DEATH|AnimalVoiceTurkeyPoultDeath
+    ANIMAL_VOICE_TURKEY_POULT_IDLE|AnimalVoiceTurkeyPoultIdle
+    ANIMAL_VOICE_TURKEY_POULT_PAIN|AnimalVoiceTurkeyPoultPain
+    ANIMAL_VOICE_TURKEY_POULT_STRESSED|AnimalVoiceTurkeyPoultStressed
+    ANIMAL_VOICE_TURKEY_STRESSED|AnimalVoiceTurkeyStressed
+    ANTIQUE_OVEN_DOOR_CLOSE|AntiqueOvenDoorClose
+    ANTIQUE_OVEN_DOOR_OPEN|AntiqueOvenDoorOpen
+    ANTIQUE_OVEN_TRANSFER_ITEM|AntiqueOvenTransferItem
+    ARCADE_MACHINE_AMBIANCE|ArcadeMachineAmbiance
+    ARMOUR_BREAK_BONE|ArmourBreakBone
+    ARMOUR_BREAK_CHAINMAIL|ArmourBreakChainmail
+    ARMOUR_BREAK_KEVLAR|ArmourBreakKevlar
+    ARMOUR_BREAK_LEATHER|ArmourBreakLeather
+    ARMOUR_BREAK_MAGAZINE|ArmourBreakMagazine
+    ARMOUR_BREAK_METAL|ArmourBreakMetal
+    ARMOUR_BREAK_RUBBER|ArmourBreakRubber
+    ARMOUR_BREAK_SPORTS_PADDING|ArmourBreakSportsPadding
+    ARMOUR_BREAK_WOOD|ArmourBreakWood
+    ARMOUR_FIREARM_HIT_BONE|ArmourFirearmHitBone
+    ARMOUR_FIREARM_HIT_CHAINMAIL|ArmourFirearmHitChainmail
+    ARMOUR_FIREARM_HIT_KEVLAR|ArmourFirearmHitKevlar
+    ARMOUR_FIREARM_HIT_LEATHER|ArmourFirearmHitLeather
+    ARMOUR_FIREARM_HIT_MAGAZINE|ArmourFirearmHitMagazine
+    ARMOUR_FIREARM_HIT_METAL|ArmourFirearmHitMetal
+    ARMOUR_FIREARM_HIT_RUBBER|ArmourFirearmHitRubber
+    ARMOUR_FIREARM_HIT_SPORTS_PADDING|ArmourFirearmHitSportsPadding
+    ARMOUR_FIREARM_HIT_WOOD|ArmourFirearmHitWood
+    ARMOUR_MELEE_HIT_BONE|ArmourMeleeHitBone
+    ARMOUR_MELEE_HIT_CHAINMAIL|ArmourMeleeHitChainmail
+    ARMOUR_MELEE_HIT_KEVLAR|ArmourMeleeHitKevlar
+    ARMOUR_MELEE_HIT_LEATHER|ArmourMeleeHitLeather
+    ARMOUR_MELEE_HIT_MAGAZINE|ArmourMeleeHitMagazine
+    ARMOUR_MELEE_HIT_METAL|ArmourMeleeHitMetal
+    ARMOUR_MELEE_HIT_RUBBER|ArmourMeleeHitRubber
+    ARMOUR_MELEE_HIT_SPORTS_PADDING|ArmourMeleeHitSportsPadding
+    ARMOUR_MELEE_HIT_WOOD|ArmourMeleeHitWood
+    ATTACH_ROPE_ANIMAL|AttachRopeAnimal
+    ATTACH_ROPE_TREE|AttachRopeTree
+    ATTACK_SHOVE|AttackShove
+    ATTACK_STOMP|AttackStomp
+    AXE_BREAK|AxeBreak
+    AXE_DROP|AxeDrop
+    AXE_EQUIP|AxeEquip
+    AXE_HIT|AxeHit
+    AXE_UNEQUIP|AxeUnEquip
+    AXE_SAW_BLADE_BREAK|AxeSawBladeBreak
+    AXE_SAW_BLADE_DROP|AxeSawBladeDrop
+    AXE_SAW_BLADE_EQUIP|AxeSawBladeEquip
+    AXE_SAW_BLADE_HIT|AxeSawBladeHit
+    AXE_SAW_BLADE_SWING|AxeSawBladeSwing
+    AXE_SAW_BLADE_UNEQUIP|AxeSawBladeUnEquip
+    AXE_SCRAP_CLEAVER_BREAK|AxeScrapCleaverBreak
+    AXE_SCRAP_CLEAVER_DROP|AxeScrapCleaverDrop
+    AXE_SCRAP_CLEAVER_EQUIP|AxeScrapCleaverEquip
+    AXE_SCRAP_CLEAVER_HIT|AxeScrapCleaverHit
+    AXE_SCRAP_CLEAVER_SWING|AxeScrapCleaverSwing
+    AXE_SCRAP_CLEAVER_UNEQUIP|AxeScrapCleaverUnEquip
+    AXE_SWING|AxeSwing
+    BADMINTON_RACKET_BREAK|BadmintonRacketBreak
+    BADMINTON_RACKET_DROP|BadmintonRacketDrop
+    BADMINTON_RACKET_EQUIP|BadmintonRacketEquip
+    BADMINTON_RACKET_HIT|BadmintonRacketHit
+    BADMINTON_RACKET_SWING|BadmintonRacketSwing
+    BADMINTON_RACKET_UNEQUIP|BadmintonRacketUnEquip
+    BALL_PEEN_HAMMER_BREAK|BallPeenHammerBreak
+    BALL_PEEN_HAMMER_DROP|BallPeenHammerDrop
+    BALL_PEEN_HAMMER_EQUIP|BallPeenHammerEquip
+    BALL_PEEN_HAMMER_HIT|BallPeenHammerHit
+    BALL_PEEN_HAMMER_SWING|BallPeenHammerSwing
+    BALL_PEEN_HAMMER_UNEQUIP|BallPeenHammerUnEquip
+    BANJO_BREAK|BanjoBreak
+    BANJO_DROP|BanjoDrop
+    BANJO_EQUIP|BanjoEquip
+    BANJO_HIT|BanjoHit
+    BANJO_SWING|BanjoSwing
+    BANJO_UNEQUIP|BanjoUnEquip
+    BARBED_WIRE_ICE_HOCKEY_STICK_BREAK|BarbedWireIceHockeyStickBreak
+    BARBED_WIRE_ICE_HOCKEY_STICK_DROP|BarbedWireIceHockeyStickDrop
+    BARBED_WIRE_ICE_HOCKEY_STICK_EQUIP|BarbedWireIceHockeyStickEquip
+    BARBED_WIRE_ICE_HOCKEY_STICK_HIT|BarbedWireIceHockeyStickHit
+    BARBED_WIRE_ICE_HOCKEY_STICK_SWING|BarbedWireIceHockeyStickSwing
+    BARBED_WIRE_ICE_HOCKEY_STICK_UNEQUIP|BarbedWireIceHockeyStickUnEquip
+    BARBED_WIRE_PLUNGER_BREAK|BarbedWirePlungerBreak
+    BARBED_WIRE_PLUNGER_DROP|BarbedWirePlungerDrop
+    BARBED_WIRE_PLUNGER_EQUIP|BarbedWirePlungerEquip
+    BARBED_WIRE_PLUNGER_HIT|BarbedWirePlungerHit
+    BARBED_WIRE_PLUNGER_SWING|BarbedWirePlungerSwing
+    BARBED_WIRE_PLUNGER_UNEQUIP|BarbedWirePlungerUnEquip
+    BARBELL_BREAK|BarbellBreak
+    BARBELL_DROP|BarbellDrop
+    BARBELL_EQUIP|BarbellEquip
+    BARBELL_HIT|BarbellHit
+    BARBELL_SWING|BarbellSwing
+    BARBELL_UNEQUIP|BarbellUnEquip
+    BARE_HANDS_HIT|BareHandsHit
+    BASEBALL_BAT_BREAK|BaseballBatBreak
+    BASEBALL_BAT_DROP|BaseballBatDrop
+    BASEBALL_BAT_EQUIP|BaseballBatEquip
+    BASEBALL_BAT_HIT|BaseballBatHit
+    BASEBALL_BAT_SWING|BaseballBatSwing
+    BASEBALL_BAT_UNEQUIP|BaseballBatUnEquip
+    BBQDOOR_CLOSE|BBQDoorClose
+    BBQDOOR_OPEN|BBQDoorOpen
+    BBQPROPANE_RUNNING|BBQPropaneRunning
+    BBQPROPANE_TANK_INSERT|BBQPropaneTankInsert
+    BBQPROPANE_TANK_REMOVE|BBQPropaneTankRemove
+    BBQREGULAR_ADD_FUEL|BBQRegularAddFuel
+    BBQREGULAR_LIGHT|BBQRegularLight
+    BBQREGULAR_RUNNING|BBQRegularRunning
+    BBQTRANSFER_ITEM|BBQTransferItem
+    BEGIN_REMOVE_BARRICADE_METAL|BeginRemoveBarricadeMetal
+    BEGIN_REMOVE_BARRICADE_PLANK|BeginRemoveBarricadePlank
+    BEGIN_REMOVE_BARRICADE_PLANK_CROWBAR|BeginRemoveBarricadePlankCrowbar
+    BIN_DUMPSTER_CLOSE|BinDumpsterClose
+    BIN_DUMPSTER_OPEN|BinDumpsterOpen
+    BIN_DUMPSTER_TRANSFER_ITEM|BinDumpsterTransferItem
+    BIN_METAL_TRANSFER_ITEM|BinMetalTransferItem
+    BIN_METAL_COVER_CLOSE|BinMetalCoverClose
+    BIN_METAL_COVER_OPEN|BinMetalCoverOpen
+    BIN_METAL_COVER_TRANSFER_ITEM|BinMetalCoverTransferItem
+    BIN_PLASTIC_TRANSFER_ITEM|BinPlasticTransferItem
+    BIN_PLASTIC_COVER_CLOSE|BinPlasticCoverClose
+    BIN_PLASTIC_COVER_OPEN|BinPlasticCoverOpen
+    BIN_PLASTIC_COVER_TRANSFER_ITEM|BinPlasticCoverTransferItem
+    BIRD_IN_METAL_TRAP|BirdInMetalTrap
+    BIRD_IN_TREE|BirdInTree
+    BIRD_IN_WOOD_TRAP|BirdInWoodTrap
+    BLOCK_MACE_BREAK|BlockMaceBreak
+    BLOCK_MACE_DROP|BlockMaceDrop
+    BLOCK_MACE_EQUIP|BlockMaceEquip
+    BLOCK_MACE_HIT|BlockMaceHit
+    BLOCK_MACE_SWING|BlockMaceSwing
+    BLOCK_MACE_UNEQUIP|BlockMaceUnEquip
+    BLOCK_MAUL_BREAK|BlockMaulBreak
+    BLOCK_MAUL_DROP|BlockMaulDrop
+    BLOCK_MAUL_EQUIP|BlockMaulEquip
+    BLOCK_MAUL_HIT|BlockMaulHit
+    BLOCK_MAUL_SWING|BlockMaulSwing
+    BLOCK_MAUL_UNEQUIP|BlockMaulUnEquip
+    BLOOD_SPLATTER|BloodSplatter
+    BLOW_HARMONICA|BlowHarmonica
+    BLOW_TORCH|BlowTorch
+    BLOW_WHISTLE|BlowWhistle
+    BODY_HIT_GROUND|BodyHitGround
+    BOILING_FOOD|BoilingFood
+    BOLT_CUTTER_BREAK|BoltCutterBreak
+    BOLT_CUTTER_DROP|BoltCutterDrop
+    BOLT_CUTTER_EQUIP|BoltCutterEquip
+    BOLT_CUTTER_HIT|BoltCutterHit
+    BOLT_CUTTER_SWING|BoltCutterSwing
+    BOLT_CUTTER_UNEQUIP|BoltCutterUnEquip
+    BONE_CLUB_BREAK|BoneClubBreak
+    BONE_CLUB_DROP|BoneClubDrop
+    BONE_CLUB_EQUIP|BoneClubEquip
+    BONE_CLUB_HIT|BoneClubHit
+    BONE_CLUB_SPIKED_BREAK|BoneClubSpikedBreak
+    BONE_CLUB_SPIKED_DROP|BoneClubSpikedDrop
+    BONE_CLUB_SPIKED_EQUIP|BoneClubSpikedEquip
+    BONE_CLUB_SPIKED_HIT|BoneClubSpikedHit
+    BONE_CLUB_SPIKED_SWING|BoneClubSpikedSwing
+    BONE_CLUB_SPIKED_UNEQUIP|BoneClubSpikedUnEquip
+    BONE_CLUB_SWING|BoneClubSwing
+    BONE_CLUB_UNEQUIP|BoneClubUnEquip
+    BONE_HATCHET_BREAK|BoneHatchetBreak
+    BONE_HATCHET_DROP|BoneHatchetDrop
+    BONE_HATCHET_EQUIP|BoneHatchetEquip
+    BONE_HATCHET_HIT|BoneHatchetHit
+    BONE_HATCHET_SWING|BoneHatchetSwing
+    BONE_HATCHET_UNEQUIP|BoneHatchetUnEquip
+    BOWLING_PIN_BREAK|BowlingPinBreak
+    BOWLING_PIN_DROP|BowlingPinDrop
+    BOWLING_PIN_EQUIP|BowlingPinEquip
+    BOWLING_PIN_HIT|BowlingPinHit
+    BOWLING_PIN_NAILS_BREAK|BowlingPinNailsBreak
+    BOWLING_PIN_NAILS_DROP|BowlingPinNailsDrop
+    BOWLING_PIN_NAILS_EQUIP|BowlingPinNailsEquip
+    BOWLING_PIN_NAILS_HIT|BowlingPinNailsHit
+    BOWLING_PIN_NAILS_SWING|BowlingPinNailsSwing
+    BOWLING_PIN_NAILS_UNEQUIP|BowlingPinNailsUnEquip
+    BOWLING_PIN_SWING|BowlingPinSwing
+    BOWLING_PIN_UNEQUIP|BowlingPinUnEquip
+    BOX_OF_ROUNDS_OPEN_ALL|BoxOfRoundsOpenAll
+    BOX_OF_ROUNDS_OPEN_ONE|BoxOfRoundsOpenOne
+    BOX_OF_ROUNDS_PLACE_ALL|BoxOfRoundsPlaceAll
+    BOX_OF_ROUNDS_PLACE_ONE|BoxOfRoundsPlaceOne
+    BOX_OF_SHELLS_OPEN_ALL|BoxOfShellsOpenAll
+    BOX_OF_SHELLS_OPEN_ONE|BoxOfShellsOpenOne
+    BOX_OF_SHELLS_PLACE_ALL|BoxOfShellsPlaceAll
+    BOX_OF_SHELLS_PLACE_ONE|BoxOfShellsPlaceOne
+    BRASS_NAMEPLATE_BREAK|BrassNameplateBreak
+    BRASS_NAMEPLATE_DROP|BrassNameplateDrop
+    BRASS_NAMEPLATE_EQUIP|BrassNameplateEquip
+    BRASS_NAMEPLATE_HIT|BrassNameplateHit
+    BRASS_NAMEPLATE_SWING|BrassNameplateSwing
+    BRASS_NAMEPLATE_UNEQUIP|BrassNameplateUnEquip
+    BREAD_KNIFE_BREAK|BreadKnifeBreak
+    BREAD_KNIFE_DROP|BreadKnifeDrop
+    BREAD_KNIFE_EQUIP|BreadKnifeEquip
+    BREAD_KNIFE_HIT|BreadKnifeHit
+    BREAD_KNIFE_SWING|BreadKnifeSwing
+    BREAD_KNIFE_UNEQUIP|BreadKnifeUnEquip
+    BREAK_BARRICADE_METAL|BreakBarricadeMetal
+    BREAK_BARRICADE_PLANK|BreakBarricadePlank
+    BREAK_DOOR|BreakDoor
+    BREAK_FISHING_LINE|BreakFishingLine
+    BREAK_FURNITURE|BreakFurniture
+    BREAK_FURNITURE_CERAMIC|BreakFurnitureCeramic
+    BREAK_FURNITURE_METAL|BreakFurnitureMetal
+    BREAK_GLASS_ITEM|BreakGlassItem
+    BREAK_LOCK_ON_WINDOW|BreakLockOnWindow
+    BREAK_METAL_ITEM|BreakMetalItem
+    BREAK_OBJECT|BreakObject
+    BREAK_PLANT|BreakPlant
+    BREAK_WOOD_ITEM|BreakWoodItem
+    BROADCAST_EMERGENCY|BroadcastEmergency
+    BROKEN_ACOUSTIC_GUITAR_BREAK|BrokenAcousticGuitarBreak
+    BROKEN_ACOUSTIC_GUITAR_DROP|BrokenAcousticGuitarDrop
+    BROKEN_ACOUSTIC_GUITAR_HIT|BrokenAcousticGuitarHit
+    BROKEN_ACOUSTIC_GUITAR_EQUIP|BrokenAcousticGuitarEquip
+    BROKEN_ACOUSTIC_GUITAR_NECK_BREAK|BrokenAcousticGuitarNeckBreak
+    BROKEN_ACOUSTIC_GUITAR_NECK_DROP|BrokenAcousticGuitarNeckDrop
+    BROKEN_ACOUSTIC_GUITAR_NECK_EQUIP|BrokenAcousticGuitarNeckEquip
+    BROKEN_ACOUSTIC_GUITAR_NECK_UNEQUIP|BrokenAcousticGuitarNeckUnEquip
+    BROKEN_ACOUSTIC_GUITAR_NECK_HIT|BrokenAcousticGuitarNeckHit
+    BROKEN_ACOUSTIC_GUITAR_NECK_SWING|BrokenAcousticGuitarNeckSwing
+    BROKEN_ACOUSTIC_GUITAR_SWING|BrokenAcousticGuitarSwing
+    BROKEN_ACOUSTIC_GUITAR_UNEQUIP|BrokenAcousticGuitarUnEquip
+    BROKEN_BANJO_NECK_BREAK|BrokenBanjoNeckBreak
+    BROKEN_BANJO_NECK_DROP|BrokenBanjoNeckDrop
+    BROKEN_BANJO_NECK_EQUIP|BrokenBanjoNeckEquip
+    BROKEN_BANJO_NECK_HIT|BrokenBanjoNeckHit
+    BROKEN_BANJO_NECK_SWING|BrokenBanjoNeckSwing
+    BROKEN_BANJO_NECK_UNEQUIP|BrokenBanjoNeckUnEquip
+    BROKEN_BASEBALL_BAT_BREAK|BrokenBaseballBatBreak
+    BROKEN_BASEBALL_BAT_DROP|BrokenBaseballBatDrop
+    BROKEN_BASEBALL_BAT_EQUIP|BrokenBaseballBatEquip
+    BROKEN_BASEBALL_BAT_UNEQUIP|BrokenBaseballBatUnEquip
+    BROKEN_BASEBALL_BAT_HIT|BrokenBaseballBatHit
+    BROKEN_BASEBALL_BAT_SWING|BrokenBaseballBatSwing
+    BROKEN_CRUDE_SWORD_BREAK|BrokenCrudeSwordBreak
+    BROKEN_CRUDE_SWORD_DROP|BrokenCrudeSwordDrop
+    BROKEN_CRUDE_SWORD_EQUIP|BrokenCrudeSwordEquip
+    BROKEN_CRUDE_SWORD_HIT|BrokenCrudeSwordHit
+    BROKEN_CRUDE_SWORD_STAB|BrokenCrudeSwordStab
+    BROKEN_CRUDE_SWORD_SWING|BrokenCrudeSwordSwing
+    BROKEN_CRUDE_SWORD_UNEQUIP|BrokenCrudeSwordUnEquip
+    BROKEN_ELECTRIC_BASS_NECK_BREAK|BrokenElectricBassNeckBreak
+    BROKEN_ELECTRIC_BASS_NECK_DROP|BrokenElectricBassNeckDrop
+    BROKEN_ELECTRIC_BASS_NECK_EQUIP|BrokenElectricBassNeckEquip
+    BROKEN_ELECTRIC_BASS_NECK_HIT|BrokenElectricBassNeckHit
+    BROKEN_ELECTRIC_BASS_NECK_SWING|BrokenElectricBassNeckSwing
+    BROKEN_ELECTRIC_BASS_NECK_UNEQUIP|BrokenElectricBassNeckUnEquip
+    BROKEN_ELECTRIC_GUITAR_NECK_BREAK|BrokenElectricGuitarNeckBreak
+    BROKEN_ELECTRIC_GUITAR_NECK_DROP|BrokenElectricGuitarNeckDrop
+    BROKEN_ELECTRIC_GUITAR_NECK_EQUIP|BrokenElectricGuitarNeckEquip
+    BROKEN_ELECTRIC_GUITAR_NECK_HIT|BrokenElectricGuitarNeckHit
+    BROKEN_ELECTRIC_GUITAR_NECK_SWING|BrokenElectricGuitarNeckSwing
+    BROKEN_ELECTRIC_GUITAR_NECK_UNEQUIP|BrokenElectricGuitarNeckUnEquip
+    BROKEN_FIELD_HOCKEY_STICK_BREAK|BrokenFieldHockeyStickBreak
+    BROKEN_FIELD_HOCKEY_STICK_DROP|BrokenFieldHockeyStickDrop
+    BROKEN_FIELD_HOCKEY_STICK_EQUIP|BrokenFieldHockeyStickEquip
+    BROKEN_FIELD_HOCKEY_STICK_HIT|BrokenFieldHockeyStickHit
+    BROKEN_FIELD_HOCKEY_STICK_SWING|BrokenFieldHockeyStickSwing
+    BROKEN_FIELD_HOCKEY_STICK_UNEQUIP|BrokenFieldHockeyStickUnEquip
+    BROKEN_GARDEN_TOOL_HANDLE_BREAK|BrokenGardenToolHandleBreak
+    BROKEN_GARDEN_TOOL_HANDLE_DROP|BrokenGardenToolHandleDrop
+    BROKEN_GARDEN_TOOL_HANDLE_EQUIP|BrokenGardenToolHandleEquip
+    BROKEN_GARDEN_TOOL_HANDLE_HIT|BrokenGardenToolHandleHit
+    BROKEN_GARDEN_TOOL_HANDLE_SWING|BrokenGardenToolHandleSwing
+    BROKEN_GARDEN_TOOL_HANDLE_UNEQUIP|BrokenGardenToolHandleUnEquip
+    BROKEN_KATANA_BREAK|BrokenKatanaBreak
+    BROKEN_KATANA_DROP|BrokenKatanaDrop
+    BROKEN_KATANA_EQUIP|BrokenKatanaEquip
+    BROKEN_KATANA_HIT|BrokenKatanaHit
+    BROKEN_KATANA_SWING|BrokenKatanaSwing
+    BROKEN_KATANA_UNEQUIP|BrokenKatanaUnEquip
+    BROKEN_LARGE_BRANCH_BREAK|BrokenLargeBranchBreak
+    BROKEN_LARGE_BRANCH_DROP|BrokenLargeBranchDrop
+    BROKEN_LARGE_BRANCH_EQUIP|BrokenLargeBranchEquip
+    BROKEN_LARGE_BRANCH_UNEQUIP|BrokenLargeBranchUnEquip
+    BROKEN_LARGE_BRANCH_HIT|BrokenLargeBranchHit
+    BROKEN_LARGE_BRANCH_SWING|BrokenLargeBranchSwing
+    BROKEN_LONG_HANDLE_BREAK|BrokenLongHandleBreak
+    BROKEN_LONG_HANDLE_DROP|BrokenLongHandleDrop
+    BROKEN_LONG_HANDLE_EQUIP|BrokenLongHandleEquip
+    BROKEN_LONG_HANDLE_HIT|BrokenLongHandleHit
+    BROKEN_LONG_HANDLE_SWING|BrokenLongHandleSwing
+    BROKEN_LONG_HANDLE_UNEQUIP|BrokenLongHandleUnEquip
+    BROKEN_LONG_STICK_BREAK|BrokenLongStickBreak
+    BROKEN_LONG_STICK_DROP|BrokenLongStickDrop
+    BROKEN_LONG_STICK_EQUIP|BrokenLongStickEquip
+    BROKEN_LONG_STICK_HIT|BrokenLongStickHit
+    BROKEN_LONG_STICK_SWING|BrokenLongStickSwing
+    BROKEN_LONG_STICK_UNEQUIP|BrokenLongStickUnEquip
+    BROKEN_NAILED_BASEBALL_BAT_BREAK|BrokenNailedBaseballBatBreak
+    BROKEN_NAILED_BASEBALL_BAT_DROP|BrokenNailedBaseballBatDrop
+    BROKEN_NAILED_BASEBALL_BAT_EQUIP|BrokenNailedBaseballBatEquip
+    BROKEN_NAILED_BASEBALL_BAT_HIT|BrokenNailedBaseballBatHit
+    BROKEN_NAILED_BASEBALL_BAT_SWING|BrokenNailedBaseballBatSwing
+    BROKEN_NAILED_BASEBALL_BAT_UNEQUIP|BrokenNailedBaseballBatUnEquip
+    BROKEN_NAIL_LARGE_BRANCH_BREAK|BrokenNailLargeBranchBreak
+    BROKEN_NAIL_LARGE_BRANCH_DROP|BrokenNailLargeBranchDrop
+    BROKEN_NAIL_LARGE_BRANCH_EQUIP|BrokenNailLargeBranchEquip
+    BROKEN_NAIL_LARGE_BRANCH_HIT|BrokenNailLargeBranchHit
+    BROKEN_NAIL_LARGE_BRANCH_SWING|BrokenNailLargeBranchSwing
+    BROKEN_NAIL_LARGE_BRANCH_UNEQUIP|BrokenNailLargeBranchUnEquip
+    BROKEN_NAIL_LONG_HANDLE_BREAK|BrokenNailLongHandleBreak
+    BROKEN_NAIL_LONG_HANDLE_DROP|BrokenNailLongHandleDrop
+    BROKEN_NAIL_LONG_HANDLE_EQUIP|BrokenNailLongHandleEquip
+    BROKEN_NAIL_LONG_HANDLE_HIT|BrokenNailLongHandleHit
+    BROKEN_NAIL_LONG_HANDLE_SWING|BrokenNailLongHandleSwing
+    BROKEN_NAIL_LONG_HANDLE_UNEQUIP|BrokenNailLongHandleUnEquip
+    BROKEN_NAIL_SPIKED_FIELD_HOCKEY_STICK_BREAK|BrokenNailSpikedFieldHockeyStickBreak
+    BROKEN_NAIL_SPIKED_FIELD_HOCKEY_STICK_DROP|BrokenNailSpikedFieldHockeyStickDrop
+    BROKEN_NAIL_SPIKED_FIELD_HOCKEY_STICK_EQUIP|BrokenNailSpikedFieldHockeyStickEquip
+    BROKEN_NAIL_SPIKED_FIELD_HOCKEY_STICK_HIT|BrokenNailSpikedFieldHockeyStickHit
+    BROKEN_NAIL_SPIKED_FIELD_HOCKEY_STICK_SWING|BrokenNailSpikedFieldHockeyStickSwing
+    BROKEN_NAIL_SPIKED_FIELD_HOCKEY_STICK_UNEQUIP|BrokenNailSpikedFieldHockeyStickUnEquip
+    BROKEN_SCRAP_SWORD_BREAK|BrokenScrapSwordBreak
+    BROKEN_SCRAP_SWORD_DROP|BrokenScrapSwordDrop
+    BROKEN_SCRAP_SWORD_EQUIP|BrokenScrapSwordEquip
+    BROKEN_SCRAP_SWORD_HIT|BrokenScrapSwordHit
+    BROKEN_SCRAP_SWORD_STAB|BrokenScrapSwordStab
+    BROKEN_SCRAP_SWORD_SWING|BrokenScrapSwordSwing
+    BROKEN_SCRAP_SWORD_UNEQUIP|BrokenScrapSwordUnEquip
+    BROKEN_SWORD_BREAK|BrokenSwordBreak
+    BROKEN_SWORD_DROP|BrokenSwordDrop
+    BROKEN_SWORD_EQUIP|BrokenSwordEquip
+    BROKEN_SWORD_HIT|BrokenSwordHit
+    BROKEN_SWORD_STAB|BrokenSwordStab
+    BROKEN_SWORD_SWING|BrokenSwordSwing
+    BROKEN_SWORD_UNEQUIP|BrokenSwordUnEquip
+    BROKEN_WOODEN_STICK_BREAK|BrokenWoodenStickBreak
+    BROKEN_WOODEN_STICK_DROP|BrokenWoodenStickDrop
+    BROKEN_WOODEN_STICK_EQUIP|BrokenWoodenStickEquip
+    BROKEN_WOODEN_STICK_HIT|BrokenWoodenStickHit
+    BROKEN_WOODEN_STICK_SWING|BrokenWoodenStickSwing
+    BROKEN_WOODEN_STICK_UNEQUIP|BrokenWoodenStickUnEquip
+    BROOM_BARBED_WIRE_BREAK|BroomBarbedWireBreak
+    BROOM_BARBED_WIRE_DROP|BroomBarbedWireDrop
+    BROOM_BARBED_WIRE_EQUIP|BroomBarbedWireEquip
+    BROOM_BARBED_WIRE_HIT|BroomBarbedWireHit
+    BROOM_BARBED_WIRE_SWING|BroomBarbedWireSwing
+    BROOM_BARBED_WIRE_UNEQUIP|BroomBarbedWireUnEquip
+    BROOM_BREAK|BroomBreak
+    BROOM_DROP|BroomDrop
+    BROOM_EQUIP|BroomEquip
+    BROOM_HIT|BroomHit
+    BROOM_SWING|BroomSwing
+    BROOM_UNEQUIP|BroomUnEquip
+    BUCKET_MACE_METAL_BREAK|BucketMaceMetalBreak
+    BUCKET_MACE_METAL_DROP|BucketMaceMetalDrop
+    BUCKET_MACE_METAL_EQUIP|BucketMaceMetalEquip
+    BUCKET_MACE_METAL_HIT|BucketMaceMetalHit
+    BUCKET_MACE_METAL_SWING|BucketMaceMetalSwing
+    BUCKET_MACE_METAL_UNEQUIP|BucketMaceMetalUnEquip
+    BUCKET_MACE_WOODEN_BREAK|BucketMaceWoodenBreak
+    BUCKET_MACE_WOODEN_DROP|BucketMaceWoodenDrop
+    BUCKET_MACE_WOODEN_EQUIP|BucketMaceWoodenEquip
+    BUCKET_MACE_WOODEN_HIT|BucketMaceWoodenHit
+    BUCKET_MACE_WOODEN_SWING|BucketMaceWoodenSwing
+    BUCKET_MACE_WOODEN_UNEQUIP|BucketMaceWoodenUnEquip
+    BUILDING_GENERIC|BuildingGeneric
+    BUILD_FENCE_CAIRN|BuildFenceCairn
+    BUILD_FENCE_GRAVELBAG|BuildFenceGravelbag
+    BUILD_FENCE_GRAVELBAG_FOLEY|BuildFenceGravelbagFoley
+    BUILD_FENCE_SANDBAG|BuildFenceSandbag
+    BUILD_FENCE_SANDBAG_FOLEY|BuildFenceSandbagFoley
+    BUILD_METAL_STRUCTURE_LARGE_POLE_FENCE|BuildMetalStructureLargePoleFence
+    BUILD_METAL_STRUCTURE_LARGE_WIRED_FENCE|BuildMetalStructureLargeWiredFence
+    BUILD_METAL_STRUCTURE_MEDIUM|BuildMetalStructureMedium
+    BUILD_METAL_STRUCTURE_SMALL|BuildMetalStructureSmall
+    BUILD_METAL_STRUCTURE_SMALL_POLE_FENCE|BuildMetalStructureSmallPoleFence
+    BUILD_METAL_STRUCTURE_SMALL_SCRAP|BuildMetalStructureSmallScrap
+    BUILD_METAL_STRUCTURE_SMALL_WIRED_FENCE|BuildMetalStructureSmallWiredFence
+    BUILD_METAL_STRUCTURE_WALL_FRAME|BuildMetalStructureWallFrame
+    BUILD_WOODEN_STRUCTURE_LARGE|BuildWoodenStructureLarge
+    BUILD_WOODEN_STRUCTURE_MEDIUM|BuildWoodenStructureMedium
+    BUILD_WOODEN_STRUCTURE_SMALL|BuildWoodenStructureSmall
+    BULLET_HIT_BODY|BulletHitBody
+    BULLET_IMPACT|BulletImpact
+    BURNED_OBJECT_EXPLODED|BurnedObjectExploded
+    BURNING_FLESH|BurningFlesh
+    BUSHES|Bushes
+    BUTCHERING_ADD_CORPSE|ButcheringAddCorpse
+    BUTCHERING_BLEED_CORPSE|ButcheringBleedCorpse
+    BUTCHERING_GATHER_BONES|ButcheringGatherBones
+    BUTCHERING_GATHER_MEAT_LARGE|ButcheringGatherMeatLarge
+    BUTCHERING_GATHER_MEAT_SMALL|ButcheringGatherMeatSmall
+    BUTCHERING_REMOVE_CORPSE|ButcheringRemoveCorpse
+    BUTCHERING_REMOVE_HEAD|ButcheringRemoveHead
+    BUTCHERING_SKIN_CORPSE|ButcheringSkinCorpse
+    BUTTERFLY_KNIFE_BREAK|ButterflyKnifeBreak
+    BUTTERFLY_KNIFE_DROP|ButterflyKnifeDrop
+    BUTTERFLY_KNIFE_EQUIP|ButterflyKnifeEquip
+    BUTTERFLY_KNIFE_HIT|ButterflyKnifeHit
+    BUTTERFLY_KNIFE_SWING|ButterflyKnifeSwing
+    BUTTERFLY_KNIFE_UNEQUIP|ButterflyKnifeUnequip
+    BUTTER_KNIFE_BREAK|ButterKnifeBreak
+    BUTTER_KNIFE_DROP|ButterKnifeDrop
+    BUTTER_KNIFE_EQUIP|ButterKnifeEquip
+    BUTTER_KNIFE_HIT|ButterKnifeHit
+    BUTTER_KNIFE_SWING|ButterKnifeSwing
+    BUTTER_KNIFE_UNEQUIP|ButterKnifeUnEquip
+    CAMPFIRE_ADD_FUEL|CampfireAddFuel
+    CAMPFIRE_BUILD|CampfireBuild
+    CAMPFIRE_REMOVE|CampfireRemove
+    CAMPFIRE_LIGHT|CampfireLight
+    CAMPFIRE_RUNNING|CampfireRunning
+    CANISTER_ADD_FUEL_FROM_GAS_PUMP|CanisterAddFuelFromGasPump
+    CANISTER_ADD_FUEL_SIPHON|CanisterAddFuelSiphon
+    CANOE_PADDLE_BREAK|CanoePaddleBreak
+    CANOE_PADDLE_DOUBLE_BREAK|CanoePaddleDoubleBreak
+    CANOE_PADDLE_DOUBLE_DROP|CanoePaddleDoubleDrop
+    CANOE_PADDLE_DOUBLE_EQUIP|CanoePaddleDoubleEquip
+    CANOE_PADDLE_DOUBLE_HIT|CanoePaddleDoubleHit
+    CANOE_PADDLE_DOUBLE_SWING|CanoePaddleDoubleSwing
+    CANOE_PADDLE_DOUBLE_UNEQUIP|CanoePaddleDoubleUnEquip
+    CANOE_PADDLE_DROP|CanoePaddleDrop
+    CANOE_PADDLE_EQUIP|CanoePaddleEquip
+    CANOE_PADDLE_HIT|CanoePaddleHit
+    CANOE_PADDLE_SWING|CanoePaddleSwing
+    CANOE_PADDLE_UNEQUIP|CanoePaddleUnEquip
+    CARDBOARD_BOX_CLOSE|CardboardClose
+    CARDBOARD_BOX_OPEN|CardboardOpen
+    CARDBOARD_BOX_TRANSFER_ITEM|CardboardTransferItem
+    CARDBOARD_BOX_LARGE_CLOSE|CardboardLargeClose
+    CARDBOARD_BOX_LARGE_OPEN|CardboardLargeOpen
+    CARDBOARD_BOX_LARGE_TRANSFER_ITEM|CardboardLargeTransferItem
+    CARPENTRY_CHISEL_BREAK|CarpentryChiselBreak
+    CARPENTRY_CHISEL_DROP|CarpentryChiselDrop
+    CARPENTRY_CHISEL_EQUIP|CarpentryChiselEquip
+    CARPENTRY_CHISEL_HIT|CarpentryChiselHit
+    CARPENTRY_CHISEL_SWING|CarpentryChiselSwing
+    CARPENTRY_CHISEL_UNEQUIP|CarpentryChiselUnEquip
+    CARVING_FORK_BREAK|CarvingForkBreak
+    CARVING_FORK_DROP|CarvingForkDrop
+    CARVING_FORK_EQUIP|CarvingForkEquip
+    CARVING_FORK_HIT|CarvingForkHit
+    CARVING_FORK_SWING|CarvingForkSwing
+    CARVING_FORK_UNEQUIP|CarvingForkUnEquip
+    CAR_BATTERY_CHARGER_RUNNING|CarBatteryChargerRunning
+    CASH_REGISTER_CLOSE|CashRegisterClose
+    CASH_REGISTER_OPEN|CashRegisterOpen
+    CASH_REGISTER_TRANSFER_ITEM|CashRegisterTransferItem
+    CAST_FISHING_LINE|CastFishingLine
+    CATCH_FISH|CatchFish
+    CATCH_FISH_BIG|CatchFishBig
+    CATCH_FISH_SMALL|CatchFishSmall
+    CATCH_TRASH_WITH_ROD|CatchTrashWithRod
+    CHAIR_LEG_BREAK|ChairLegBreak
+    CHAIR_LEG_DROP|ChairLegDrop
+    CHAIR_LEG_EQUIP|ChairLegEquip
+    CHAIR_LEG_HIT|ChairLegHit
+    CHAIR_LEG_NAILS_BREAK|ChairLegNailsBreak
+    CHAIR_LEG_NAILS_DROP|ChairLegNailsDrop
+    CHAIR_LEG_NAILS_EQUIP|ChairLegNailsEquip
+    CHAIR_LEG_NAILS_HIT|ChairLegNailsHit
+    CHAIR_LEG_NAILS_SWING|ChairLegNailsSwing
+    CHAIR_LEG_NAILS_UNEQUIP|ChairLegNailsUnEquip
+    CHAIR_LEG_SWING|ChairLegSwing
+    CHAIR_LEG_UNEQUIP|ChairLegUnEquip
+    CHARCOAL_BARBECUE_RUNNING|CharcoalBarbecueRunning
+    CHAT_DRAW_CARD|ChatDrawCard
+    CHAT_ROLL_DICE|ChatRollDice
+    CHECK_FISHING_NET|CheckFishingNet
+    CHEST_METAL_OPEN|ChestMetalOpen
+    CHEST_METAL_CLOSE|ChestMetalClose
+    CHEST_METAL_TRANSFER_ITEM|ChestMetalTransferItem
+    CHICKEN_COOP_METAL_CLOSE|ChickenCoopMetalClose
+    CHICKEN_COOP_METAL_OPEN|ChickenCoopMetalOpen
+    CHICKEN_COOP_WOOD_CLOSE|ChickenCoopWoodClose
+    CHICKEN_COOP_WOOD_OPEN|ChickenCoopWoodOpen
+    CHOP|Chop
+    CHOP_TREE|ChopTree
+    CLEAN_BLOOD_BLEACH|CleanBloodBleach
+    CLEAN_BLOOD_SCRUB|CleanBloodScrub
+    CLEAN_BLOOD_VEHICLE|CleanBloodVehicle
+    CLIMB_OVER_FENCE_HIGH_FAIL|ClimbOverFenceHighFail
+    CLIMB_OVER_FENCE_HIGH_START|ClimbOverFenceHighStart
+    CLIMB_OVER_FENCE_HIGH_STRUGGLE|ClimbOverFenceHighStruggle
+    CLIMB_OVER_FENCE_HIGH_SUCCESS|ClimbOverFenceHighSuccess
+    CLIMB_OVER_FENCE_LOW|ClimbOverFenceLow
+    CLIMB_SHEET_ROPE|ClimbSheetRope
+    CLIMB_THROUGH_WINDOW|ClimbThroughWindow
+    CLOCK_AMBIANCE|ClockAmbiance
+    CLOSE_AMMUNITION_BOX|CloseAmmunitionBox
+    CLOSE_BAG|CloseBag
+    CLOSE_BIOHAZARD_CONTAINER|CloseBiohazardContainer
+    CLOSE_BOOK|CloseBook
+    CLOSE_BRIEFCASE|CloseBriefcase
+    CLOSE_BULKY_CONTAINER|CloseBulkyContainer
+    CLOSE_BULKY_PROTECTIVE_CONTAINER|CloseBulkyProtectiveContainer
+    CLOSE_BULLETS_BANDOLIER|CloseBulletsBandolier
+    CLOSE_CARGO_VEST|CloseCargoVest
+    CLOSE_CHINESE_TAKEOUT_BOX|CloseChineseTakeoutBox
+    CLOSE_CLOTH_GUN_CASE|CloseClothGunCase
+    CLOSE_COOKIE_JAR|CloseCookieJar
+    CLOSE_COOKIE_JAR_TEDDY|CloseCookieJarTeddy
+    CLOSE_COOLER|CloseCooler
+    CLOSE_FABRIC_POUCH|CloseFabricPouch
+    CLOSE_FIRST_AID_KIT_CAMPING|CloseFirstAidKitCamping
+    CLOSE_FIRST_AID_KIT_MILITARY|CloseFirstAidKitMilitary
+    CLOSE_FIRST_AID_MILITARY|CloseFirstAidMilitary
+    CLOSE_FRIDGE|CloseFridge
+    CLOSE_FRIDGE_SLIDING|CloseFridgeSliding
+    CLOSE_HALLOWEEN_BUCKET|CloseHalloweenBucket
+    CLOSE_HAT_BOX|CloseHatBox
+    CLOSE_HIDE_FANNY_PACK|CloseHideFannyPack
+    CLOSE_HOLLOW_BOOK|CloseHollowBook
+    CLOSE_HUMIDOR|CloseHumidor
+    CLOSE_HYDRATION_PACK|CloseHydrationPack
+    CLOSE_INSTRUMENT_CASE_LARGE|CloseInstrumentCaseLarge
+    CLOSE_INSTRUMENT_CASE_SMALL|CloseInstrumentCaseSmall
+    CLOSE_KEY_RING|CloseKeyRing
+    CLOSE_LEATHER_BAG|CloseLeatherBag
+    CLOSE_MAGAZINE|CloseMagazine
+    CLOSE_MAKEUP_CASE|CloseMakeupCase
+    CLOSE_MEDIUM_PLASTIC_BOX|CloseMediumPlasticBox
+    CLOSE_METAL_TOOLBOX|CloseMetalToolbox
+    CLOSE_PAPER_BAG|ClosePaperBag
+    CLOSE_PARCEL_LARGE|CloseParcelLarge
+    CLOSE_PARCEL_MEDIUM|CloseParcelMedium
+    CLOSE_PARCEL_SMALL|CloseParcelSmall
+    CLOSE_PENCIL_CASE|ClosePencilCase
+    CLOSE_PHOTO_ALBUM|ClosePhotoAlbum
+    CLOSE_PLASTIC_BAG|ClosePlasticBag
+    CLOSE_PRESENT_LARGE|ClosePresentLarge
+    CLOSE_PRESENT_MEDIUM|ClosePresentMedium
+    CLOSE_PRESENT_SMALL|ClosePresentSmall
+    CLOSE_PRODUCE_BOX_LARGE|CloseProduceBoxLarge
+    CLOSE_PRODUCE_BOX_MEDIUM|CloseProduceBoxMedium
+    CLOSE_PRODUCE_BOX_SMALL|CloseProduceBoxSmall
+    CLOSE_PROTECTIVE_CASE_LARGE|CloseProtectiveCaseLarge
+    CLOSE_PROTECTIVE_CASE_MEDIUM|CloseProtectiveCaseMedium
+    CLOSE_PROTECTIVE_CASE_SMALL|CloseProtectiveCaseSmall
+    CLOSE_SACK|CloseSack
+    CLOSE_SATCHEL|CloseSatchel
+    CLOSE_SATCHEL_FISHING|CloseSatchelFishing
+    CLOSE_SATCHEL_MAIL|CloseSatchelMail
+    CLOSE_SATCHEL_MEDICAL|CloseSatchelMedical
+    CLOSE_SATCHEL_MILITARY|CloseSatchelMilitary
+    CLOSE_SHEET_SLING_BAG|CloseSheetSlingBag
+    CLOSE_SHELLS_BANDOLIER|CloseShellsBandolier
+    CLOSE_SHOE_BOX|CloseShoeBox
+    CLOSE_SHOULDER_HOLSTER|CloseShoulderHolster
+    CLOSE_SMALL_METAL_BOX|CloseSmallMetalBox
+    CLOSE_SMALL_WOODEN_BOX|CloseSmallWoodenBox
+    CLOSE_STYROFOAM_TAKEOUT_BOX|CloseStyrofoamTakeoutBox
+    CLOSE_SUITCASE|CloseSuitcase
+    CLOSE_TOOL_ROLL_FABRIC|CloseToolRollFabric
+    CLOSE_TOOL_ROLL_LEATHER|CloseToolRollLeather
+    CLOSE_TOTE_BAG|CloseToteBag
+    CLOSE_WALLET|CloseWallet
+    CLOSE_WICKER_BASKET|CloseWickerBasket
+    CLOSE_WINDOW|CloseWindow
+    CLOTHES_RACK_TRANSFER_ITEM|ClothesRackTransferItem
+    CLOTHES_RIPPING|ClothesRipping
+    CLOTHING_DRYER_FINISHED|ClothingDryerFinished
+    CLOTHING_DRYER_RUNNING|ClothingDryerRunning
+    CLOTHING_WASHER_FINISHED|ClothingWasherFinished
+    CLOTHING_WASHER_RUNNING|ClothingWasherRunning
+    CLUB_HAMMER_BREAK|ClubHammerBreak
+    CLUB_HAMMER_DROP|ClubHammerDrop
+    CLUB_HAMMER_EQUIP|ClubHammerEquip
+    CLUB_HAMMER_HIT|ClubHammerHit
+    CLUB_HAMMER_SWING|ClubHammerSwing
+    CLUB_HAMMER_UNEQUIP|ClubHammerUnEquip
+    CONTROL_STATION_AMBIANCE|ControlStationAmbiance
+    CORK_POP_CHAMPAGNE|CorkPopChampagne
+    CORK_POP_WINE|CorkPopWine
+    CORPSE_ADJUST_GRIP|CorpseAdjustGrip
+    CORPSE_DRAG|CorpseDrag
+    CORPSE_DRAG_TURN|CorpseDragTurn
+    CORPSE_DROP|CorpseDrop
+    CORPSE_DROP_BY_ARMS|CorpseDropByArms
+    CORPSE_DROP_BY_LEGS|CorpseDropByLegs
+    CORPSE_FLIES|CorpseFlies
+    CORPSE_GRAB_BY_ARMS|CorpseGrabByArms
+    CORPSE_GRAB_BY_LEGS|CorpseGrabByLegs
+    CORPSE_LAND|CorpseLand
+    CORPSE_THROW_OUT_WINDOW|CorpseThrowOutWindow
+    CRAFT_FIX_WEAPON|CraftFixWeapon
+    CRAFT_MAKE_CEMENT|CraftMakeCement
+    CRAFT_METAL_SAWING|CraftMetalSawing
+    CRAFT_MINERAL_DEPOSIT_HIT|CraftMineralDepositHit
+    CRAFT_MINERAL_DEPOSIT_REMOVE|CraftMineralDepositRemove
+    CRAFT_PACK_UNPACK|CraftPackUnpack
+    CRAFT_PREPARE_COOKING|CraftPrepareCooking
+    CRAFT_STONES_REMOVE|CraftStonesRemove
+    CRAFT_SHEET_SLING_BAG|CraftSheetSlingBag
+    CRAFT_WEAPON_SPEAR_BONE|CraftWeaponSpearBone
+    CRAFT_WEAPON_SPEAR_WOOD|CraftWeaponSpearWood
+    CRAFT_WELDING|CraftWelding
+    CRATE_METAL_CLOSE|CrateMetalClose
+    CRATE_METAL_OPEN|CrateMetalOpen
+    CRATE_METAL_TRANSFER_ITEM|CrateMetalTransferItem
+    CRATE_MILITARY_CLOSE|CrateMilitaryClose
+    CRATE_MILITARY_OPEN|CrateMilitaryOpen
+    CRATE_MILITARY_TRANSFER_ITEM|CrateMilitaryTransferItem
+    CRATE_PLASTIC_TRANSFER_ITEM|CratePlasticTransferItem
+    CRATE_WOOD_CLOSE|CrateWoodClose
+    CRATE_WOOD_OPEN|CrateWoodOpen
+    CRATE_WOOD_TRANSFER_ITEM|CrateWoodTransferItem
+    CROWBAR_BREAK|CrowbarBreak
+    CROWBAR_DROP|CrowbarDrop
+    CROWBAR_EQUIP|CrowbarEquip
+    CROWBAR_HIT|CrowbarHit
+    CROWBAR_SWING|CrowbarSwing
+    CROWBAR_UNEQUIP|CrowbarUnEquip
+    CRUDE_BLADE_BREAK|CrudeBladeBreak
+    CRUDE_BLADE_DROP|CrudeBladeDrop
+    CRUDE_BLADE_EQUIP|CrudeBladeEquip
+    CRUDE_BLADE_HIT|CrudeBladeHit
+    CRUDE_BLADE_LONG_BREAK|CrudeBladeLongBreak
+    CRUDE_BLADE_LONG_DROP|CrudeBladeLongDrop
+    CRUDE_BLADE_LONG_EQUIP|CrudeBladeLongEquip
+    CRUDE_BLADE_LONG_HIT|CrudeBladeLongHit
+    CRUDE_BLADE_LONG_STAB|CrudeBladeLongStab
+    CRUDE_BLADE_LONG_SWING|CrudeBladeLongSwing
+    CRUDE_BLADE_LONG_UNEQUIP|CrudeBladeLongUnEquip
+    CRUDE_BLADE_SWING|CrudeBladeSwing
+    CRUDE_BLADE_UNEQUIP|CrudeBladeUnEquip
+    CRUDE_KNIFE_BREAK|CrudeKnifeBreak
+    CRUDE_KNIFE_DROP|CrudeKnifeDrop
+    CRUDE_KNIFE_EQUIP|CrudeKnifeEquip
+    CRUDE_KNIFE_HIT|CrudeKnifeHit
+    CRUDE_KNIFE_UNEQUIP|CrudeKnifeUnEquip
+    CRUDE_KNIFE_LONG_BREAK|CrudeKnifeLongBreak
+    CRUDE_KNIFE_LONG_DROP|CrudeKnifeLongDrop
+    CRUDE_KNIFE_LONG_EQUIP|CrudeKnifeLongEquip
+    CRUDE_KNIFE_LONG_HIT|CrudeKnifeLongHit
+    CRUDE_KNIFE_LONG_STAB|CrudeKnifeLongStab
+    CRUDE_KNIFE_LONG_SWING|CrudeKnifeLongSwing
+    CRUDE_KNIFE_LONG_UNEQUIP|CrudeKnifeLongUnEquip
+    CRUDE_KNIFE_SWING|CrudeKnifeSwing
+    CRUDE_MACHETE_BREAK|CrudeMacheteBreak
+    CRUDE_MACHETE_DROP|CrudeMacheteDrop
+    CRUDE_MACHETE_EQUIP|CrudeMacheteEquip
+    CRUDE_MACHETE_HIT|CrudeMacheteHit
+    CRUDE_MACHETE_SWING|CrudeMacheteSwing
+    CRUDE_MACHETE_UNEQUIP|CrudeMacheteUnEquip
+    CRUDE_SHORT_SWORD_BREAK|CrudeShortSwordBreak
+    CRUDE_SHORT_SWORD_DROP|CrudeShortSwordDrop
+    CRUDE_SHORT_SWORD_EQUIP|CrudeShortSwordEquip
+    CRUDE_SHORT_SWORD_HIT|CrudeShortSwordHit
+    CRUDE_SHORT_SWORD_SWING|CrudeShortSwordSwing
+    CRUDE_SHORT_SWORD_UNEQUIP|CrudeShortSwordUnEquip
+    CRUDE_SPEAR_BREAK|CrudeSpearBreak
+    CRUDE_SPEAR_EQUIP|CrudeSpearEquip
+    CRUDE_SPEAR_HIT|CrudeSpearHit
+    CRUDE_SPEAR_STAB|CrudeSpearStab
+    CRUDE_SPEAR_SWING|CrudeSpearSwing
+    CRUDE_SPEAR_UNEQUIP|CrudeSpearUnEquip
+    CRUDE_SWORD_BREAK|CrudeSwordBreak
+    CRUDE_SWORD_DROP|CrudeSwordDrop
+    CRUDE_SWORD_EQUIP|CrudeSwordEquip
+    CRUDE_SWORD_HIT|CrudeSwordHit
+    CRUDE_SWORD_SWING|CrudeSwordSwing
+    CRUDE_SWORD_UNEQUIP|CrudeSwordUnEquip
+    CUDGEL_BONE_BREAK|CudgelBoneBreak
+    CUDGEL_BONE_DROP|CudgelBoneDrop
+    CUDGEL_BONE_EQUIP|CudgelBoneEquip
+    CUDGEL_BONE_HIT|CudgelBoneHit
+    CUDGEL_BONE_SWING|CudgelBoneSwing
+    CUDGEL_BONE_UNEQUIP|CudgelBoneUnEquip
+    CUDGEL_BRAKE_DISC_BREAK|CudgelBrakeDiscBreak
+    CUDGEL_BRAKE_DISC_DROP|CudgelBrakeDiscDrop
+    CUDGEL_BRAKE_DISC_EQUIP|CudgelBrakeDiscEquip
+    CUDGEL_BRAKE_DISC_HIT|CudgelBrakeDiscHit
+    CUDGEL_BRAKE_DISC_SWING|CudgelBrakeDiscSwing
+    CUDGEL_BRAKE_DISC_UNEQUIP|CudgelBrakeDiscUnEquip
+    CURTAIN_LONG_CLOSE|CurtainLongClose
+    CURTAIN_LONG_OPEN|CurtainLongOpen
+    CURTAIN_SHADE_CLOSE|CurtainShadeClose
+    CURTAIN_SHADE_OPEN|CurtainShadeOpen
+    CURTAIN_SHEET_ADD|CurtainSheetAdd
+    CURTAIN_SHEET_CLOSE|CurtainSheetClose
+    CURTAIN_SHEET_OPEN|CurtainSheetOpen
+    CURTAIN_SHEET_REMOVE|CurtainSheetRemove
+    CURTAIN_SHORT_CLOSE|CurtainShortClose
+    CURTAIN_SHORT_OPEN|CurtainShortOpen
+    DESERT_EAGLE_AIM_RELEASE|DesertEagleAimRelease
+    DESERT_EAGLE_BREAK|DesertEagleBreak
+    DESERT_EAGLE_BRING_TO_BEAR|DesertEagleBringToBear
+    DESERT_EAGLE_CARTRIDGE_FALL|DesertEagleCartridgeFall
+    DESERT_EAGLE_DROP|DesertEagleDrop
+    DESERT_EAGLE_EJECT_AMMO|DesertEagleEjectAmmo
+    DESERT_EAGLE_EJECT_AMMO_START|DesertEagleEjectAmmoStart
+    DESERT_EAGLE_EJECT_AMMO_STOP|DesertEagleEjectAmmoStop
+    DESERT_EAGLE_EQUIP|DesertEagleEquip
+    DESERT_EAGLE_INSERT_AMMO|DesertEagleInsertAmmo
+    DESERT_EAGLE_INSERT_AMMO_START|DesertEagleInsertAmmoStart
+    DESERT_EAGLE_INSERT_AMMO_STOP|DesertEagleInsertAmmoStop
+    DESERT_EAGLE_JAM|DesertEagleJam
+    DESERT_EAGLE_RACK|DesertEagleRack
+    DESERT_EAGLE_SHOOT|DesertEagleShoot
+    DESERT_EAGLE_UNEQUIP|DesertEagleUnequip
+    DETACH_ROPE_ANIMAL|DetachRopeAnimal
+    DETACH_ROPE_TREE|DetachRopeTree
+    DIG_FURROW_WITH_HANDS|DigFurrowWithHands
+    DIG_FURROW_WITH_SHOVEL|DigFurrowWithShovel
+    DIG_FURROW_WITH_TROWEL|DigFurrowWithTrowel
+    DISHWASHER_CLOSE|DishwasherClose
+    DISHWASHER_OPEN|DishwasherOpen
+    DISHWASHER_TRANSFER_ITEM|DishwasherTransferItem
+    DISMANTLE|Dismantle
+    DISMANTLE_FAILED|DismantleFailed
+    DOOR_AMBIANCE|DoorAmbiance
+    DOOR_IS_BLOCKED|DoorIsBlocked
+    DOOR_IS_LOCKED|DoorIsLocked
+    DOOR_METAL_SMALL_CLOSE|DoorMetalSmallClose
+    DOOR_METAL_SMALL_OPEN|DoorMetalSmallOpen
+    DOOR_METAL_SMALL_TRANSFER_ITEM|DoorMetalSmallTransferItem
+    DOOR_WOOD_MEDIUM_CLOSE|DoorWoodMediumClose
+    DOOR_WOOD_MEDIUM_OPEN|DoorWoodMediumOpen
+    DOOR_WOOD_MEDIUM_TRANSFER_ITEM|DoorWoodMediumTransferItem
+    DOOR_WOOD_SMALL_CLOSE|DoorWoodSmallClose
+    DOOR_WOOD_SMALL_OPEN|DoorWoodSmallOpen
+    DOOR_WOOD_SMALL_TRANSFER_ITEM|DoorWoodSmallTransferItem
+    DOUBLE_BARREL_SHOTGUN_AIM_RELEASE|DoubleBarrelShotgunAimRelease
+    DOUBLE_BARREL_SHOTGUN_BREAK|DoubleBarrelShotgunBreak
+    DOUBLE_BARREL_SHOTGUN_BRING_TO_BEAR|DoubleBarrelShotgunBringToBear
+    DOUBLE_BARREL_SHOTGUN_CARTRIDGE_FALL|DoubleBarrelShotgunCartridgeFall
+    DOUBLE_BARREL_SHOTGUN_DROP|DoubleBarrelShotgunDrop
+    DOUBLE_BARREL_SHOTGUN_EJECT_AMMO|DoubleBarrelShotgunEjectAmmo
+    DOUBLE_BARREL_SHOTGUN_EJECT_AMMO_START|DoubleBarrelShotgunEjectAmmoStart
+    DOUBLE_BARREL_SHOTGUN_EJECT_AMMO_STOP|DoubleBarrelShotgunEjectAmmoStop
+    DOUBLE_BARREL_SHOTGUN_EQUIP|DoubleBarrelShotgunEquip
+    DOUBLE_BARREL_SHOTGUN_INSERT_AMMO|DoubleBarrelShotgunInsertAmmo
+    DOUBLE_BARREL_SHOTGUN_INSERT_AMMO_START|DoubleBarrelShotgunInsertAmmoStart
+    DOUBLE_BARREL_SHOTGUN_INSERT_AMMO_STOP|DoubleBarrelShotgunInsertAmmoStop
+    DOUBLE_BARREL_SHOTGUN_JAM|DoubleBarrelShotgunJam
+    DOUBLE_BARREL_SHOTGUN_SHOOT|DoubleBarrelShotgunShoot
+    DOUBLE_BARREL_SHOTGUN_UN_EQUIP|DoubleBarrelShotgunUnEquip
+    DRAWER_METAL_CLOSE|DrawerMetalClose
+    DRAWER_METAL_OPEN|DrawerMetalOpen
+    DRAWER_METAL_TRANSFER_ITEM|DrawerMetalTransferItem
+    DRAWER_WOOD_CLOSE|DrawerWoodClose
+    DRAWER_WOOD_LARGE_CLOSE|DrawerWoodLargeClose
+    DRAWER_WOOD_LARGE_OPEN|DrawerWoodLargeOpen
+    DRAWER_WOOD_LARGE_TRANSFER_ITEM|DrawerWoodLargeTransferItem
+    DRAWER_WOOD_OPEN|DrawerWoodOpen
+    DRAWER_WOOD_TRANSFER_ITEM|DrawerWoodTransferItem
+    DRINKING_FROM_BOTTLE|DrinkingFromBottle
+    DRINKING_FROM_BOTTLE_GLASS|DrinkingFromBottleGlass
+    DRINKING_FROM_BOTTLE_PLASTIC|DrinkingFromBottlePlastic
+    DRINKING_FROM_CAN|DrinkingFromCan
+    DRINKING_FROM_CARTON|DrinkingFromCarton
+    DRINKING_FROM_GENERIC|DrinkingFromGeneric
+    DRINKING_FROM_MUG|DrinkingFromMug
+    DRINKING_FROM_POOL|DrinkingFromPool
+    DRINKING_FROM_RIVER|DrinkingFromRiver
+    DRINKING_FROM_TAP|DrinkingFromTap
+    DRINKING_FROM_TOILET|DrinkingFromToilet
+    DROP_BAG|DropBag
+    DROP_SOIL_FROM_DIRT_BAG|DropSoilFromDirtBag
+    DROP_SOIL_FROM_GRAVEL_BAG|DropSoilFromGravelBag
+    DROP_SOIL_FROM_SAND_BAG|DropSoilFromSandBag
+    DROP_SOIL_FROM_SHOVEL|DropSoilFromShovel
+    DROP_SOIL_FROM_TROWEL|DropSoilFromTrowel
+    DRUMSTICK_BREAK|DrumstickBreak
+    DRUMSTICK_DROP|DrumstickDrop
+    DRUMSTICK_EQUIP|DrumstickEquip
+    DRUMSTICK_HIT|DrumstickHit
+    DRUMSTICK_SWING|DrumstickSwing
+    DRUMSTICK_UNEQUIP|DrumstickUnEquip
+    DRYING_RACK_LEATHER_CRAFT|DryingRackLeatherCraft
+    DRYING_RACK_LEATHER_INSERT|DryingRackLeatherInsert
+    DRYING_RACK_LEATHER_REMOVE|DryingRackLeatherRemove
+    DRYING_RACK_PLANTS_CRAFT|DryingRackPlantsCraft
+    DRYING_RACK_PLANTS_INSERT|DryingRackPlantsInsert
+    DRYING_RACK_PLANTS_REMOVE|DryingRackPlantsRemove
+    DUMB_BELL_BREAK|DumbBellBreak
+    DUMB_BELL_DROP|DumbBellDrop
+    DUMB_BELL_EQUIP|DumbBellEquip
+    DUMB_BELL_HIT|DumbBellHit
+    DUMB_BELL_SWING|DumbBellSwing
+    DUMB_BELL_UNEQUIP|DumbBellUnEquip
+    EATING|Eating
+    EATING_CRISPY|EatingCrispy
+    EATING_DEAD_ANIMAL|EatingDeadAnimal
+    EATING_FRUIT|EatingFruit
+    EATING_MUSHY|EatingMushy
+    EATING_SOUP|EatingSoup
+    ELECTRIC_BASS_BREAK|ElectricBassBreak
+    ELECTRIC_BASS_DROP|ElectricBassDrop
+    ELECTRIC_BASS_HIT|ElectricBassHit
+    ELECTRIC_BASS_EQUIP|ElectricBassEquip
+    ELECTRIC_BASS_SWING|ElectricBassSwing
+    ELECTRIC_BASS_UNEQUIP|ElectricBassUnEquip
+    ELECTRIC_GUITAR_BREAK|ElectricGuitarBreak
+    ELECTRIC_GUITAR_DROP|ElectricGuitarDrop
+    ELECTRIC_GUITAR_EQUIP|ElectricGuitarEquip
+    ELECTRIC_GUITAR_HIT|ElectricGuitarHit
+    ELECTRIC_GUITAR_SWING|ElectricGuitarSwing
+    ELECTRIC_GUITAR_UNEQUIP|ElectricGuitarUnEquip
+    EMOTE_CLAPPING|EmoteClapping
+    EMPTY_BOWL_FROM_FOOD|EmptyBowlFromFood
+    EMPTY_BOWL_FROM_SOUP|EmptyBowlFromSoup
+    EMPTY_BOWL_FROM_WATER|EmptyBowlFromWater
+    EMPTY_MAYONNAISE|EmptyMayonnaise
+    EMPTY_PAINT_CAN|EmptyPaintCan
+    EMPTY_PAN|EmptyPan
+    EMPTY_POT|EmptyPot
+    EMPTY_POT_FROM_WATER|EmptyPotFromWater
+    ENGINE_MAUL_BREAK|EngineMaulBreak
+    ENGINE_MAUL_DROP|EngineMaulDrop
+    ENGINE_MAUL_EQUIP|EngineMaulEquip
+    ENGINE_MAUL_HIT|EngineMaulHit
+    ENGINE_MAUL_SWING|EngineMaulSwing
+    ENGINE_MAUL_UNEQUIP|EngineMaulUnEquip
+    ENTRENCHING_TOOL_BREAK|EntrenchingToolBreak
+    ENTRENCHING_TOOL_DROP|EntrenchingToolDrop
+    ENTRENCHING_TOOL_EQUIP|EntrenchingToolEquip
+    ENTRENCHING_TOOL_HIT|EntrenchingToolHit
+    ENTRENCHING_TOOL_SWING|EntrenchingToolSwing
+    ENTRENCHING_TOOL_UNEQUIP|EntrenchingToolUnequip
+    EQUIP_ALICE_BELT|EquipAliceBelt
+    EQUIP_BACKPACK_LARGE|EquipBackpackLarge
+    EQUIP_BACKPACK_SMALL|EquipBackpackSmall
+    EQUIP_CLOTH_GUN_CASE|EquipClothGunCase
+    EQUIP_DUFFLE_BAG|EquipDuffleBag
+    EQUIP_FANNY_PACK|EquipFannyPack
+    EQUIP_LEATHER_BAG|EquipLeatherBag
+    EQUIP_SATCHEL|EquipSatchel
+    EQUIP_SHEET_SLING|EquipSheetSling
+    EXERCISE_BURPEES|ExerciseBurpees
+    FACTORY_MACHINE_AMBIANCE|FactoryMachineAmbiance
+    FALLING_TREE|FallingTree
+    FALL_HEAVY|FallHeavy
+    FALL_LIGHT|FallLight
+    FARM_GATE_BLOCKED|FarmGateBlocked
+    FARM_GATE_BREAK|FarmGateBreak
+    FARM_GATE_CLOSE|FarmGateClose
+    FARM_GATE_LOCK|FarmGateLock
+    FARM_GATE_LOCKED|FarmGateLocked
+    FARM_GATE_OPEN|FarmGateOpen
+    FARM_GATE_UNLOCK|FarmGateUnlock
+    FEMALE_BEING_EATEN_DEATH|FemaleBeingEatenDeath
+    FEMALE_ZOMBIE_BITE_A|FemaleZombieBiteA
+    FEMALE_ZOMBIE_BITE_B|FemaleZombieBiteB
+    FEMALE_ZOMBIE_BITE_C|FemaleZombieBiteC
+    FEMALE_ZOMBIE_SPRINTER_BITE_A|FemaleZombieSprinterBiteA
+    FEMALE_ZOMBIE_SPRINTER_BITE_B|FemaleZombieSprinterBiteB
+    FEMALE_ZOMBIE_SPRINTER_VOICE_A|FemaleZombieSprinterVoiceA
+    FEMALE_ZOMBIE_SPRINTER_VOICE_B|FemaleZombieSprinterVoiceB
+    FEMALE_ZOMBIE_VOICE_A|FemaleZombieVoiceA
+    FEMALE_ZOMBIE_VOICE_B|FemaleZombieVoiceB
+    FEMALE_ZOMBIE_VOICE_C|FemaleZombieVoiceC
+    FIGHTING_KNIFE_BREAK|FightingKnifeBreak
+    FIGHTING_KNIFE_DROP|FightingKnifeDrop
+    FIGHTING_KNIFE_EQUIP|FightingKnifeEquip
+    FIGHTING_KNIFE_HIT|FightingKnifeHit
+    FIGHTING_KNIFE_STAB|FightingKnifeStab
+    FIGHTING_KNIFE_SWING|FightingKnifeSwing
+    FIGHTING_KNIFE_UNEQUIP|FightingKnifeUnEquip
+    FILE_BREAK|FileBreak
+    FILE_DROP|FileDrop
+    FILE_EQUIP|FileEquip
+    FILE_HIT|FileHit
+    FILE_SWING|FileSwing
+    FILE_UNEQUIP|FileUnEquip
+    FIRE|Fire
+    FIREPLACE_ADD_FUEL|FireplaceAddFuel
+    FIREPLACE_LIGHT|FireplaceLight
+    FIREPLACE_POKER_BREAK|FireplacePokerBreak
+    FIREPLACE_POKER_DROP|FireplacePokerDrop
+    FIREPLACE_POKER_EQUIP|FireplacePokerEquip
+    FIREPLACE_POKER_HIT|FireplacePokerHit
+    FIREPLACE_POKER_SWING|FireplacePokerSwing
+    FIREPLACE_POKER_UNEQUIP|FireplacePokerUnEquip
+    FIREPLACE_RUNNING|FireplaceRunning
+    FIREPLACE_TRANSFER_ITEM|FireplaceTransferItem
+    FIRE_CRACKER_EQUIP|FireCrackerEquip
+    FIRE_CRACKER_EXPLODE|FireCrackerExplode
+    FIRE_CRACKER_THROW|FireCrackerThrow
+    FIRE_CRACKER_UNEQUIP|FireCrackerUnEquip
+    FIRE_CRACKER_SINGLE_EQUIP|FireCrackerSingleEquip
+    FIRE_CRACKER_SINGLE_EXPLODE|FireCrackerSingleExplode
+    FIRE_CRACKER_SINGLE_THROW|FireCrackerSingleThrow
+    FIRE_CRACKER_SINGLE_UNEQUIP|FireCrackerSingleUnEquip
+    FIRE_HARDENED_CRAFTED_SPEAR_BREAK|FireHardenedCraftedSpearBreak
+    FIRE_HARDENED_CRAFTED_SPEAR_EQUIP|FireHardenedCraftedSpearEquip
+    FIRE_HARDENED_CRAFTED_SPEAR_HIT|FireHardenedCraftedSpearHit
+    FIRE_HARDENED_CRAFTED_SPEAR_STAB|FireHardenedCraftedSpearStab
+    FIRE_HARDENED_CRAFTED_SPEAR_SWING|FireHardenedCraftedSpearSwing
+    FIRE_HARDENED_CRAFTED_SPEAR_UNEQUIP|FireHardenedCraftedSpearUnEquip
+    FIRST_AID_APPLY_ALCOHOL|FirstAidApplyAlcohol
+    FIRST_AID_APPLY_ALCOHOL_WIPES|FirstAidApplyAlcoholWipes
+    FIRST_AID_APPLY_BANDAGE|FirstAidApplyBandage
+    FIRST_AID_APPLY_SPLINT|FirstAidApplySplint
+    FIRST_AID_APPLY_STITCH|FirstAidApplyStitch
+    FIRST_AID_CLEAN_BURN|FirstAidCleanBurn
+    FIRST_AID_CLEAN_RAG|FirstAidCleanRag
+    FIRST_AID_FRACTURE|FirstAidFracture
+    FIRST_AID_REMOVE_FROM_WOUND|FirstAidRemoveFromWound
+    FIRST_AID_TAKE_PILLS|FirstAidTakePills
+    FISHING_ROD_BREAK|FishingRodBreak
+    FISHING_ROD_DROP|FishingRodDrop
+    FISHING_ROD_EQUIP|FishingRodEquip
+    FISHING_ROD_HIT|FishingRodHit
+    FISHING_ROD_SWING|FishingRodSwing
+    FISHING_ROD_UNEQUIP|FishingRodUnEquip
+    FISH_BREATH|FishBreath
+    FISH_GAFF_HOOK_BREAK|FishGaffHookBreak
+    FISH_GAFF_HOOK_DROP|FishGaffHookDrop
+    FISH_GAFF_HOOK_EQUIP|FishGaffHookEquip
+    FISH_GAFF_HOOK_HIT|FishGaffHookHit
+    FISH_GAFF_HOOK_SWING|FishGaffHookSwing
+    FISH_GAFF_HOOK_UNEQUIP|FishGaffHookUnEquip
+    FIXING_ITEM_FAILED|FixingItemFailed
+    FIX_WITH_TAPE|FixWithTape
+    FLAME_TRAP_EQUIP|FlameTrapEquip
+    FLAME_TRAP_EXPLODE|FlameTrapExplode
+    FLAME_TRAP_THROW|FlameTrapThrow
+    FLAME_TRAP_UNEQUIP|FlameTrapUnEquip
+    FLASHLIGHT_OFF|FlashlightOff
+    FLASHLIGHT_ON|FlashlightOn
+    FLASHLIGHT_PEN_OFF|FlashlightPenOff
+    FLASHLIGHT_PEN_ON|FlashlightPenOn
+    FLUTE_BREAK|FluteBreak
+    FLUTE_DROP|FluteDrop
+    FLUTE_EQUIP|FluteEquip
+    FLUTE_HIT|FluteHit
+    FLUTE_SWING|FluteSwing
+    FLUTE_UNEQUIP|FluteUnEquip
+    FORAGING_DISCARD|ForagingDiscard
+    FORAGING_PICKUP|ForagingPickup
+    FORK_BREAK|ForkBreak
+    FORK_DROP|ForkDrop
+    FORK_EQUIP|ForkEquip
+    FORK_HIT|ForkHit
+    FORK_SWING|ForkSwing
+    FORK_UNEQUIP|ForkUnEquip
+    FOUNTAIN_BIG_AMBIANCE|FountainBigAmbiance
+    FOUNTAIN_SMALL_AMBIANCE|FountainSmallAmbiance
+    FRIDGE_HUM_A|FridgeHumA
+    FRIDGE_HUM_B|FridgeHumB
+    FRIDGE_HUM_C|FridgeHumC
+    FRIDGE_HUM_D|FridgeHumD
+    FRIDGE_HUM_E|FridgeHumE
+    FRIDGE_HUM_F|FridgeHumF
+    FRYING_FOOD|FryingFood
+    FRYING_PAN_BREAK|FryingPanBreak
+    FRYING_PAN_DROP|FryingPanDrop
+    FRYING_PAN_EQUIP|FryingPanEquip
+    FRYING_PAN_HIT|FryingPanHit
+    FRYING_PAN_SWING|FryingPanSwing
+    FRYING_PAN_UNEQUIP|FryingPanUnEquip
+    GAIN_EXPERIENCE_LEVEL|GainExperienceLevel
+    GARAGE_DOOR_BLOCKED|GarageDoorBlocked
+    GARAGE_DOOR_BREAK|GarageDoorBreak
+    GARAGE_DOOR_CLOSE|GarageDoorClose
+    GARAGE_DOOR_LOCK|GarageDoorLock
+    GARAGE_DOOR_LOCKED|GarageDoorLocked
+    GARAGE_DOOR_OPEN|GarageDoorOpen
+    GARAGE_DOOR_UNLOCK|GarageDoorUnlock
+    GARDEN_FORK_BASEBALL_BAT_BREAK|GardenForkBaseballBatBreak
+    GARDEN_FORK_BASEBALL_BAT_DROP|GardenForkBaseballBatDrop
+    GARDEN_FORK_BASEBALL_BAT_EQUIP|GardenForkBaseballBatEquip
+    GARDEN_FORK_BASEBALL_BAT_HIT|GardenForkBaseballBatHit
+    GARDEN_FORK_BASEBALL_BAT_SWING|GardenForkBaseballBatSwing
+    GARDEN_FORK_BASEBALL_BAT_UNEQUIP|GardenForkBaseballBatUnEquip
+    GARDEN_FORK_BREAK|GardenForkBreak
+    GARDEN_FORK_CUDGEL_BREAK|GardenForkCudgelBreak
+    GARDEN_FORK_CUDGEL_DROP|GardenForkCudgelDrop
+    GARDEN_FORK_CUDGEL_EQUIP|GardenForkCudgelEquip
+    GARDEN_FORK_CUDGEL_HIT|GardenForkCudgelHit
+    GARDEN_FORK_CUDGEL_SWING|GardenForkCudgelSwing
+    GARDEN_FORK_CUDGEL_UNEQUIP|GardenForkCudgelUnEquip
+    GARDEN_FORK_DROP|GardenForkDrop
+    GARDEN_FORK_EQUIP|GardenForkEquip
+    GARDEN_FORK_HIT|GardenForkHit
+    GARDEN_FORK_SWING|GardenForkSwing
+    GARDEN_FORK_UNEQUIP|GardenForkUnEquip
+    GARDEN_HOE_BREAK|GardenHoeBreak
+    GARDEN_HOE_DROP|GardenHoeDrop
+    GARDEN_HOE_EQUIP|GardenHoeEquip
+    GARDEN_HOE_HIT|GardenHoeHit
+    GARDEN_HOE_SWING|GardenHoeSwing
+    GARDEN_HOE_UNEQUIP|GardenHoeUnEquip
+    GAS_PUMP_AMBIANCE|GasPumpAmbiance
+    GAVEL_BREAK|GavelBreak
+    GAVEL_DROP|GavelDrop
+    GAVEL_EQUIP|GavelEquip
+    GAVEL_HIT|GavelHit
+    GAVEL_SWING|GavelSwing
+    GAVEL_UNEQUIP|GavelUnEquip
+    GENERATOR_ADD_FUEL|GeneratorAddFuel
+    GENERATOR_BACKFIRE|GeneratorBackfire
+    GENERATOR_CONNECT|GeneratorConnect
+    GENERATOR_FAILED_TO_START|GeneratorFailedToStart
+    GENERATOR_LOOP|GeneratorLoop
+    GENERATOR_REPAIR|GeneratorRepair
+    GENERATOR_STARTING|GeneratorStarting
+    GENERATOR_STOPPING|GeneratorStopping
+    GET_WATER_FROM_DISPENSER|GetWaterFromDispenser
+    GET_WATER_FROM_DISPENSER_CERAMIC|GetWaterFromDispenserCeramic
+    GET_WATER_FROM_DISPENSER_GLASS|GetWaterFromDispenserGlass
+    GET_WATER_FROM_DISPENSER_METAL_BIG|GetWaterFromDispenserMetalBig
+    GET_WATER_FROM_DISPENSER_METAL_MEDIUM|GetWaterFromDispenserMetalMedium
+    GET_WATER_FROM_DISPENSER_PLASTIC_BIG|GetWaterFromDispenserPlasticBig
+    GET_WATER_FROM_DISPENSER_PLASTIC_MEDIUM|GetWaterFromDispenserPlasticMedium
+    GET_WATER_FROM_LAKE|GetWaterFromLake
+    GET_WATER_FROM_LAKE_BOTTLE|GetWaterFromLakeBottle
+    GET_WATER_FROM_LAKE_SMALL|GetWaterFromLakeSmall
+    GET_WATER_FROM_TAP|GetWaterFromTap
+    GET_WATER_FROM_TAP_CERAMIC|GetWaterFromTapCeramic
+    GET_WATER_FROM_TAP_GLASS|GetWaterFromTapGlass
+    GET_WATER_FROM_TAP_METAL_BIG|GetWaterFromTapMetalBig
+    GET_WATER_FROM_TAP_METAL_MEDIUM|GetWaterFromTapMetalMedium
+    GET_WATER_FROM_TAP_PLASTIC_BIG|GetWaterFromTapPlasticBig
+    GET_WATER_FROM_TAP_PLASTIC_MEDIUM|GetWaterFromTapPlasticMedium
+    GET_WATER_FROM_TOILET|GetWaterFromToilet
+    GIVE_FOOD_ANIMAL|GiveFoodAnimal
+    GIVE_WATER_ANIMAL|GiveWaterAnimal
+    GLASS_SHIV_BREAK|GlassShivBreak
+    GLASS_SHIV_DROP|GlassShivDrop
+    GLASS_SHIV_EQUIP|GlassShivEquip
+    GLASS_SHIV_HIT|GlassShivHit
+    GLASS_SHIV_SWING|GlassShivSwing
+    GLASS_SHIV_UNEQUIP|GlassShivUnEquip
+    GOLFCLUB_BREAK|GolfclubBreak
+    GOLFCLUB_DROP|GolfclubDrop
+    GOLFCLUB_EQUIP|GolfclubEquip
+    GOLFCLUB_HIT|GolfclubHit
+    GOLFCLUB_SWING|GolfclubSwing
+    GOLFCLUB_UNEQUIP|GolfclubUnEquip
+    GRAB_EGGS|GrabEggs
+    GRIDDLE_PAN_BREAK|GriddlePanBreak
+    GRIDDLE_PAN_DROP|GriddlePanDrop
+    GRIDDLE_PAN_EQUIP|GriddlePanEquip
+    GRIDDLE_PAN_HIT|GriddlePanHit
+    GRIDDLE_PAN_SWING|GriddlePanSwing
+    GRIDDLE_PAN_UNEQUIP|GriddlePanUnEquip
+    HAIR_CUT_SCISSORS|HairCutScissors
+    HAMMERING|Hammering
+    HAMMER_BREAK|HammerBreak
+    HAMMER_DROP|HammerDrop
+    HAMMER_EQUIP|HammerEquip
+    HAMMER_HIT|HammerHit
+    HAMMER_SWING|HammerSwing
+    HAMMER_UNEQUIP|HammerUnEquip
+    HANDGUARD_DAGGER_BREAK|HandguardDaggerBreak
+    HANDGUARD_DAGGER_DROP|HandguardDaggerDrop
+    HANDGUARD_DAGGER_EQUIP|HandguardDaggerEquip
+    HANDGUARD_DAGGER_HIT|HandguardDaggerHit
+    HANDGUARD_DAGGER_STAB|HandguardDaggerStab
+    HANDGUARD_DAGGER_SWING|HandguardDaggerSwing
+    HANDGUARD_DAGGER_UNEQUIP|HandguardDaggerUnEquip
+    HAND_AXE_BREAK|HandAxeBreak
+    HAND_AXE_DROP|HandAxeDrop
+    HAND_AXE_EQUIP|HandAxeEquip
+    HAND_AXE_HIT|HandAxeHit
+    HAND_AXE_SWING|HandAxeSwing
+    HAND_AXE_UNEQUIP|HandAxeUnEquip
+    HAND_FORK_BREAK|HandForkBreak
+    HAND_FORK_DROP|HandForkDrop
+    HAND_FORK_EQUIP|HandForkEquip
+    HAND_FORK_HIT|HandForkHit
+    HAND_FORK_SWING|HandForkSwing
+    HAND_FORK_UNEQUIP|HandForkUnEquip
+    HAND_SCYTHE_BREAK|HandScytheBreak
+    HAND_SCYTHE_DROP|HandScytheDrop
+    HAND_SCYTHE_EQUIP|HandScytheEquip
+    HAND_SCYTHE_HIT|HandScytheHit
+    HAND_SCYTHE_SWING|HandScytheSwing
+    HAND_SCYTHE_UNEQUIP|HandScytheUnEquip
+    HAND_SHOVEL_BREAK|HandShovelBreak
+    HAND_SHOVEL_DROP|HandShovelDrop
+    HAND_SHOVEL_EQUIP|HandShovelEquip
+    HAND_SHOVEL_HIT|HandShovelHit
+    HAND_SHOVEL_SWING|HandShovelSwing
+    HAND_SHOVEL_UNEQUIP|HandShovelUnEquip
+    HARVEST_CROPS|HarvestCrops
+    HEAD_SLICE|HeadSlice
+    HEAD_SMASH|HeadSmash
+    HEAD_STAB|HeadStab
+    HEART_BEAT|HeartBeat
+    HELICOPTER|Helicopter
+    HIT_BARRICADE_METAL|HitBarricadeMetal
+    HIT_BARRICADE_PLANK|HitBarricadePlank
+    HIT_VEHICLE_PART_WITH_WEAPON|HitVehiclePartWithWeapon
+    HIT_VEHICLE_WINDOW_WITH_WEAPON|HitVehicleWindowWithWeapon
+    HOCKEY_STICK_BREAK|HockeyStickBreak
+    HOCKEY_STICK_DROP|HockeyStickDrop
+    HOCKEY_STICK_EQUIP|HockeyStickEquip
+    HOCKEY_STICK_HIT|HockeyStickHit
+    HOCKEY_STICK_SWING|HockeyStickSwing
+    HOCKEY_STICK_UNEQUIP|HockeyStickUnEquip
+    HOTDOG_MACHINE_AMBIANCE|HotdogMachineAmbiance
+    HOUSE_ALARM|HouseAlarm
+    HUMAN_FOOTSTEPS_COMBINED|HumanFootstepsCombined
+    HUNTING_KNIFE_BREAK|HuntingKnifeBreak
+    HUNTING_KNIFE_DROP|HuntingKnifeDrop
+    HUNTING_KNIFE_EQUIP|HuntingKnifeEquip
+    HUNTING_KNIFE_HIT|HuntingKnifeHit
+    HUNTING_KNIFE_SWING|HuntingKnifeSwing
+    HUNTING_KNIFE_UNEQUIP|HuntingKnifeUnEquip
+    ICE_AXE_BREAK|IceAxeBreak
+    ICE_AXE_DROP|IceAxeDrop
+    ICE_AXE_EQUIP|IceAxeEquip
+    ICE_AXE_HIT|IceAxeHit
+    ICE_AXE_SWING|IceAxeSwing
+    ICE_AXE_UNEQUIP|IceAxeUnEquip
+    ICE_PICK_BREAK|IcePickBreak
+    ICE_PICK_DROP|IcePickDrop
+    ICE_PICK_EQUIP|IcePickEquip
+    ICE_PICK_HIT|IcePickHit
+    ICE_PICK_SWING|IcePickSwing
+    ICE_PICK_UNEQUIP|IcePickUnEquip
+    IRON_BAR_BREAK|IronBarBreak
+    IRON_BAR_DROP|IronBarDrop
+    IRON_BAR_EQUIP|IronBarEquip
+    IRON_BAR_HALF_BREAK|IronBarHalfBreak
+    IRON_BAR_HALF_DROP|IronBarHalfDrop
+    IRON_BAR_HALF_EQUIP|IronBarHalfEquip
+    IRON_BAR_HALF_UNEQUIP|IronBarHalfUnEquip
+    IRON_BAR_HALF_HIT|IronBarHalfHit
+    IRON_BAR_HALF_SWING|IronBarHalfSwing
+    IRON_BAR_HIT|IronBarHit
+    IRON_BAR_SWING|IronBarSwing
+    IRON_BAR_UNEQUIP|IronBarUnEquip
+    IRON_ROD_BREAK|IronRodBreak
+    IRON_ROD_DROP|IronRodDrop
+    IRON_ROD_EQUIP|IronRodEquip
+    IRON_ROD_HALF_BREAK|IronRodHalfBreak
+    IRON_ROD_HALF_DROP|IronRodHalfDrop
+    IRON_ROD_HALF_EQUIP|IronRodHalfEquip
+    IRON_ROD_HALF_HIT|IronRodHalfHit
+    IRON_ROD_HALF_SWING|IronRodHalfSwing
+    IRON_ROD_HALF_UNEQUIP|IronRodHalfUnEquip
+    IRON_ROD_HIT|IronRodHit
+    IRON_ROD_SWING|IronRodSwing
+    IRON_ROD_UNEQUIP|IronRodUnEquip
+    JAWBONE_AXE_BREAK|JawboneAxeBreak
+    JAWBONE_AXE_DROP|JawboneAxeDrop
+    JAWBONE_AXE_EQUIP|JawboneAxeEquip
+    JAWBONE_AXE_HIT|JawboneAxeHit
+    JAWBONE_AXE_SWING|JawboneAxeSwing
+    JAWBONE_AXE_UNEQUIP|JawboneAxeUnEquip
+    JAWBONE_BREAK|JawboneBreak
+    JAWBONE_CLUB_BREAK|JawboneClubBreak
+    JAWBONE_CLUB_DROP|JawboneClubDrop
+    JAWBONE_CLUB_EQUIP|JawboneClubEquip
+    JAWBONE_CLUB_HIT|JawboneClubHit
+    JAWBONE_CLUB_SWING|JawboneClubSwing
+    JAWBONE_CLUB_UNEQUIP|JawboneClubUnEquip
+    JAWBONE_DROP|JawboneDrop
+    JAWBONE_EQUIP|JawboneEquip
+    JAWBONE_HIT|JawboneHit
+    JAWBONE_MORNINGSTAR_BREAK|JawboneMorningstarBreak
+    JAWBONE_MORNINGSTAR_DROP|JawboneMorningstarDrop
+    JAWBONE_MORNINGSTAR_EQUIP|JawboneMorningstarEquip
+    JAWBONE_MORNINGSTAR_HIT|JawboneMorningstarHit
+    JAWBONE_MORNINGSTAR_SWING|JawboneMorningstarSwing
+    JAWBONE_MORNINGSTAR_UNEQUIP|JawboneMorningstarUnEquip
+    JAWBONE_SWING|JawboneSwing
+    JAWBONE_UNEQUIP|JawboneUnEquip
+    JS14_AIM_RELEASE|JS14AimRelease
+    JS14_BREAK|JS14Break
+    JS14_BRING_TO_BEAR|JS14BringToBear
+    JS14_CARTRIDGE_FALL|JS14CartridgeFall
+    JS14_DROP|JS14Drop
+    JS14_EJECT_AMMO|JS14EjectAmmo
+    JS14_EJECT_AMMO_START|JS14EjectAmmoStart
+    JS14_EJECT_AMMO_STOP|JS14EjectAmmoStop
+    JS14_EQUIP|JS14Equip
+    JS14_INSERT_AMMO|JS14InsertAmmo
+    JS14_INSERT_AMMO_START|JS14InsertAmmoStart
+    JS14_INSERT_AMMO_STOP|JS14InsertAmmoStop
+    JS14_JAM|JS14Jam
+    JS14_RACK|JS14Rack
+    JS14_SHOOT|JS14Shoot
+    JS14_UN_EQUIP|JS14UnEquip
+    JS2000SHOTGUN_AIM_RELEASE|JS2000ShotgunAimRelease
+    JS2000SHOTGUN_BREAK|JS2000ShotgunBreak
+    JS2000SHOTGUN_BRING_TO_BEAR|JS2000ShotgunBringToBear
+    JS2000SHOTGUN_CARTRIDGE_FALL|JS2000ShotgunCartridgeFall
+    JS2000SHOTGUN_DROP|JS2000ShotgunDrop
+    JS2000SHOTGUN_EJECT_AMMO|JS2000ShotgunEjectAmmo
+    JS2000SHOTGUN_EJECT_AMMO_START|JS2000ShotgunEjectAmmoStart
+    JS2000SHOTGUN_EJECT_AMMO_STOP|JS2000ShotgunEjectAmmoStop
+    JS2000SHOTGUN_EQUIP|JS2000ShotgunEquip
+    JS2000SHOTGUN_INSERT_AMMO|JS2000ShotgunInsertAmmo
+    JS2000SHOTGUN_INSERT_AMMO_START|JS2000ShotgunInsertAmmoStart
+    JS2000SHOTGUN_INSERT_AMMO_STOP|JS2000ShotgunInsertAmmoStop
+    JS2000SHOTGUN_JAM|JS2000ShotgunJam
+    JS2000SHOTGUN_RACK|JS2000ShotgunRack
+    JS2000SHOTGUN_SHOOT|JS2000ShotgunShoot
+    JS2000SHOTGUN_UN_EQUIP|JS2000ShotgunUnEquip
+    JUKEBOX_AMBIANCE|JukeboxAmbiance
+    KATANA_BREAK|KatanaBreak
+    KATANA_DROP|KatanaDrop
+    KATANA_EQUIP|KatanaEquip
+    KATANA_HIT|KatanaHit
+    KATANA_SWING|KatanaSwing
+    KATANA_UNEQUIP|KatanaUnEquip
+    KETTLE_MACE_METAL_BREAK|KettleMaceMetalBreak
+    KETTLE_MACE_METAL_DROP|KettleMaceMetalDrop
+    KETTLE_MACE_METAL_EQUIP|KettleMaceMetalEquip
+    KETTLE_MACE_METAL_HIT|KettleMaceMetalHit
+    KETTLE_MACE_METAL_SWING|KettleMaceMetalSwing
+    KETTLE_MACE_METAL_UNEQUIP|KettleMaceMetalUnEquip
+    KETTLE_MACE_WOODEN_BREAK|KettleMaceWoodenBreak
+    KETTLE_MACE_WOODEN_DROP|KettleMaceWoodenDrop
+    KETTLE_MACE_WOODEN_EQUIP|KettleMaceWoodenEquip
+    KETTLE_MACE_WOODEN_HIT|KettleMaceWoodenHit
+    KETTLE_MACE_WOODEN_SWING|KettleMaceWoodenSwing
+    KETTLE_MACE_WOODEN_UNEQUIP|KettleMaceWoodenUnEquip
+    KEYTAR_BREAK|KeytarBreak
+    KEYTAR_DROP|KeytarDrop
+    KEYTAR_EQUIP|KeytarEquip
+    KEYTAR_HIT|KeytarHit
+    KEYTAR_SWING|KeytarSwing
+    KEYTAR_UNEQUIP|KeytarUnEquip
+    KITCHEN_KNIFE_BREAK|KitchenKnifeBreak
+    KITCHEN_KNIFE_DROP|KitchenKnifeDrop
+    KITCHEN_KNIFE_EQUIP|KitchenKnifeEquip
+    KITCHEN_KNIFE_HIT|KitchenKnifeHit
+    KITCHEN_KNIFE_SWING|KitchenKnifeSwing
+    KITCHEN_KNIFE_UNEQUIP|KitchenKnifeUnEquip
+    KNITTING|Knitting
+    KNOB_SWITCH|KnobSwitch
+    L92_AIM_RELEASE|L92AimRelease
+    L92_BREAK|L92Break
+    L92_BRING_TO_BEAR|L92BringToBear
+    L92_CARTRIDGE_FALL|L92CartridgeFall
+    L92_DROP|L92Drop
+    L92_EJECT_AMMO|L92EjectAmmo
+    L92_EJECT_AMMO_START|L92EjectAmmoStart
+    L92_EJECT_AMMO_STOP|L92EjectAmmoStop
+    L92_EQUIP|L92Equip
+    L92_INSERT_AMMO|L92InsertAmmo
+    L92_INSERT_AMMO_START|L92InsertAmmoStart
+    L92_INSERT_AMMO_STOP|L92InsertAmmoStop
+    L92_JAM|L92Jam
+    L92_RACK|L92Rack
+    L92_SHOOT|L92Shoot
+    L92_UN_EQUIP|L92UnEquip
+    L94_AIM_RELEASE|L94AimRelease
+    L94_BREAK|L94Break
+    L94_BRING_TO_BEAR|L94BringToBear
+    L94_CARTRIDGE_FALL|L94CartridgeFall
+    L94_DROP|L94Drop
+    L94_EJECT_AMMO|L94EjectAmmo
+    L94_EJECT_AMMO_START|L94EjectAmmoStart
+    L94_EJECT_AMMO_STOP|L94EjectAmmoStop
+    L94_EQUIP|L94Equip
+    L94_INSERT_AMMO|L94InsertAmmo
+    L94_INSERT_AMMO_START|L94InsertAmmoStart
+    L94_INSERT_AMMO_STOP|L94InsertAmmoStop
+    L94_JAM|L94Jam
+    L94_RACK|L94Rack
+    L94_SHOOT|L94Shoot
+    L94_UN_EQUIP|L94UnEquip
+    LACROSSE_STICK_BREAK|LacrosseStickBreak
+    LACROSSE_STICK_DROP|LacrosseStickDrop
+    LACROSSE_STICK_EQUIP|LacrosseStickEquip
+    LACROSSE_STICK_HIT|LacrosseStickHit
+    LACROSSE_STICK_SWING|LacrosseStickSwing
+    LACROSSE_STICK_UNEQUIP|LacrosseStickUnEquip
+    LADDER_FOOTSTEPS_METAL|LadderFootstepsMetal
+    LADDER_FOOTSTEPS_WOOD|LadderFootstepsWood
+    LAND_DEATH_FROM_FALL|LandDeathFromFall
+    LAND_HEAVY|LandHeavy
+    LAND_HEAVY_FROM_FALL|LandHeavyFromFall
+    LAND_LIGHT|LandLight
+    LARGE_ANIMAL_BONE_BREAK|LargeAnimalBoneBreak
+    LARGE_ANIMAL_BONE_DROP|LargeAnimalBoneDrop
+    LARGE_ANIMAL_BONE_EQUIP|LargeAnimalBoneEquip
+    LARGE_ANIMAL_BONE_HIT|LargeAnimalBoneHit
+    LARGE_ANIMAL_BONE_SWING|LargeAnimalBoneSwing
+    LARGE_ANIMAL_BONE_UNEQUIP|LargeAnimalBoneUnEquip
+    LARGE_BONE_CLUB_BREAK|LargeBoneClubBreak
+    LARGE_BONE_CLUB_DROP|LargeBoneClubDrop
+    LARGE_BONE_CLUB_EQUIP|LargeBoneClubEquip
+    LARGE_BONE_CLUB_HIT|LargeBoneClubHit
+    LARGE_BONE_CLUB_SPIKED_BREAK|LargeBoneClubSpikedBreak
+    LARGE_BONE_CLUB_SPIKED_DROP|LargeBoneClubSpikedDrop
+    LARGE_BONE_CLUB_SPIKED_EQUIP|LargeBoneClubSpikedEquip
+    LARGE_BONE_CLUB_SPIKED_HIT|LargeBoneClubSpikedHit
+    LARGE_BONE_CLUB_SPIKED_SWING|LargeBoneClubSpikedSwing
+    LARGE_BONE_CLUB_SPIKED_UNEQUIP|LargeBoneClubSpikedUnEquip
+    LARGE_BONE_CLUB_SWING|LargeBoneClubSwing
+    LARGE_BONE_CLUB_UNEQUIP|LargeBoneClubUnEquip
+    LARGE_BRANCH_BREAK|LargeBranchBreak
+    LARGE_BRANCH_DROP|LargeBranchDrop
+    LARGE_BRANCH_EQUIP|LargeBranchEquip
+    LARGE_BRANCH_UNEQUIP|LargeBranchUnEquip
+    LARGE_BRANCH_HIT|LargeBranchHit
+    LARGE_BRANCH_SWING|LargeBranchSwing
+    LARGE_HOOK_BREAK|LargeHookBreak
+    LARGE_HOOK_DROP|LargeHookDrop
+    LARGE_HOOK_EQUIP|LargeHookEquip
+    LARGE_HOOK_HIT|LargeHookHit
+    LARGE_HOOK_STAB|LargeHookStab
+    LARGE_HOOK_SWING|LargeHookSwing
+    LARGE_HOOK_UNEQUIP|LargeHookUnEquip
+    LARGE_KNIFE_BREAK|LargeKnifeBreak
+    LARGE_KNIFE_DROP|LargeKnifeDrop
+    LARGE_KNIFE_EQUIP|LargeKnifeEquip
+    LARGE_KNIFE_HIT|LargeKnifeHit
+    LARGE_KNIFE_SWING|LargeKnifeSwing
+    LARGE_KNIFE_UNEQUIP|LargeKnifeUnEquip
+    LAUNDRY_CART_TRANSFER_ITEM|LaundryCartTransferItem
+    LEAD_PIPE_BREAK|LeadPipeBreak
+    LEAD_PIPE_DROP|LeadPipeDrop
+    LEAD_PIPE_EQUIP|LeadPipeEquip
+    LEAD_PIPE_HIT|LeadPipeHit
+    LEAD_PIPE_SWING|LeadPipeSwing
+    LEAD_PIPE_UNEQUIP|LeadPipeUnEquip
+    LEAF_RAKE_BREAK|LeafRakeBreak
+    LEAF_RAKE_DROP|LeafRakeDrop
+    LEAF_RAKE_EQUIP|LeafRakeEquip
+    LEAF_RAKE_HIT|LeafRakeHit
+    LEAF_RAKE_SWING|LeafRakeSwing
+    LEAF_RAKE_UNEQUIP|LeafRakeUnEquip
+    LETTER_OPENER_BREAK|LetterOpenerBreak
+    LETTER_OPENER_DROP|LetterOpenerDrop
+    LETTER_OPENER_EQUIP|LetterOpenerEquip
+    LETTER_OPENER_HIT|LetterOpenerHit
+    LETTER_OPENER_SWING|LetterOpenerSwing
+    LETTER_OPENER_UNEQUIP|LetterOpenerUnEquip
+    LIGHTBULB_BURNED_OUT|LightbulbBurnedOut
+    LIGHT_BULB_AMBIANCE|LightBulbAmbiance
+    LIGHT_FLICKER|LightFlicker
+    LIGHT_SWITCH|LightSwitch
+    LOCK_DOOR|LockDoor
+    LOCK_VEHICLE_DOOR|LockVehicleDoor
+    LOCK_VEHICLE_DOOR_JEEP|LockVehicleDoorJeep
+    LOCK_VEHICLE_DOOR_SPORTS_CAR|LockVehicleDoorSportsCar
+    LOCK_VEHICLE_DOOR_STANDARD|LockVehicleDoorStandard
+    LOCK_VEHICLE_DOOR_VAN|LockVehicleDoorVan
+    LOCKER_METAL_OPEN|LockerMetalOpen
+    LOCKER_METAL_CLOSE|LockerMetalClose
+    LOCKER_METAL_TRANSFER_ITEM|LockerMetalTransferItem
+    LOCKER_METAL_LARGE_OPEN|LockerMetalLargeOpen
+    LOCKER_METAL_LARGE_CLOSE|LockerMetalLargeClose
+    LOCKER_METAL_LARGE_TRANSFER_ITEM|LockerMetalLargeTransferItem
+    LOG_ADD_TO_STACK|LogAddToStack
+    LOG_REMOVE_FROM_STACK|LogRemoveFromStack
+    LOG_STACK_TRANSFER_ITEM|LogStackTransferItem
+    LONG_CRUDE_SPEAR_BREAK|LongCrudeSpearBreak
+    LONG_CRUDE_SPEAR_DROP|LongCrudeSpearDrop
+    LONG_CRUDE_SPEAR_EQUIP|LongCrudeSpearEquip
+    LONG_CRUDE_SPEAR_HIT|LongCrudeSpearHit
+    LONG_CRUDE_SPEAR_STAB|LongCrudeSpearStab
+    LONG_CRUDE_SPEAR_SWING|LongCrudeSpearSwing
+    LONG_CRUDE_SPEAR_UNEQUIP|LongCrudeSpearUnEquip
+    LONG_HANDLE_BRAKE_DISC_BREAK|LongHandleBrakeDiscBreak
+    LONG_HANDLE_BRAKE_DISC_DROP|LongHandleBrakeDiscDrop
+    LONG_HANDLE_BRAKE_DISC_EQUIP|LongHandleBrakeDiscEquip
+    LONG_HANDLE_BRAKE_DISC_HIT|LongHandleBrakeDiscHit
+    LONG_HANDLE_BRAKE_DISC_SWING|LongHandleBrakeDiscSwing
+    LONG_HANDLE_BRAKE_DISC_UNEQUIP|LongHandleBrakeDiscUnEquip
+    LONG_HANDLE_CAN_BREAK|LongHandleCanBreak
+    LONG_HANDLE_CAN_DROP|LongHandleCanDrop
+    LONG_HANDLE_CAN_EQUIP|LongHandleCanEquip
+    LONG_HANDLE_CAN_HIT|LongHandleCanHit
+    LONG_HANDLE_CAN_SWING|LongHandleCanSwing
+    LONG_HANDLE_CAN_UNEQUIP|LongHandleCanUnEquip
+    LONG_MACE_BREAK|LongMaceBreak
+    LONG_MACE_DROP|LongMaceDrop
+    LONG_MACE_EQUIP|LongMaceEquip
+    LONG_MACE_HIT|LongMaceHit
+    LONG_MACE_SWING|LongMaceSwing
+    LONG_MACE_UNEQUIP|LongMaceUnEquip
+    LONG_SPEAR_BONE_BREAK|LongSpearBoneBreak
+    LONG_SPEAR_BONE_DROP|LongSpearBoneDrop
+    LONG_SPEAR_BONE_EQUIP|LongSpearBoneEquip
+    LONG_SPEAR_BONE_HIT|LongSpearBoneHit
+    LONG_SPEAR_BONE_STAB|LongSpearBoneStab
+    LONG_SPEAR_BONE_SWING|LongSpearBoneSwing
+    LONG_SPEAR_BONE_UNEQUIP|LongSpearBoneUnEquip
+    LONG_SPEAR_BREAK|LongSpearBreak
+    LONG_SPEAR_EQUIP|LongSpearEquip
+    LONG_SPEAR_HIT|LongSpearHit
+    LONG_SPEAR_STAB|LongSpearStab
+    LONG_SPEAR_SWING|LongSpearSwing
+    LONG_SPEAR_UNEQUIP|LongSpearUnEquip
+    LONG_SPIKED_CLUB_BREAK|LongSpikedClubBreak
+    LONG_SPIKED_CLUB_DROP|LongSpikedClubDrop
+    LONG_SPIKED_CLUB_EQUIP|LongSpikedClubEquip
+    LONG_SPIKED_CLUB_HIT|LongSpikedClubHit
+    LONG_SPIKED_CLUB_SWING|LongSpikedClubSwing
+    LONG_SPIKED_CLUB_UNEQUIP|LongSpikedClubUnEquip
+    LONG_STICK_BREAK|LongStickBreak
+    LONG_STICK_DROP|LongStickDrop
+    LONG_STICK_EQUIP|LongStickEquip
+    LONG_STICK_HIT|LongStickHit
+    LONG_STICK_SWING|LongStickSwing
+    LONG_STICK_UNEQUIP|LongStickUnEquip
+    LONG_STONE_SPEAR_BREAK|LongStoneSpearBreak
+    LONG_STONE_SPEAR_DROP|LongStoneSpearDrop
+    LONG_STONE_SPEAR_EQUIP|LongStoneSpearEquip
+    LONG_STONE_SPEAR_HIT|LongStoneSpearHit
+    LONG_STONE_SPEAR_STAB|LongStoneSpearStab
+    LONG_STONE_SPEAR_SWING|LongStoneSpearSwing
+    LONG_STONE_SPEAR_UNEQUIP|LongStoneSpearUnEquip
+    LURE_ANIMAL|LureAnimal
+    LURE_HIT_WATER|LureHitWater
+    M14AIM_RELEASE|M14AimRelease
+    M14BREAK|M14Break
+    M14BRING_TO_BEAR|M14BringToBear
+    M14CARTRIDGE_FALL|M14CartridgeFall
+    M14DROP|M14Drop
+    M14EJECT_AMMO|M14EjectAmmo
+    M14EJECT_AMMO_START|M14EjectAmmoStart
+    M14EJECT_AMMO_STOP|M14EjectAmmoStop
+    M14EQUIP|M14Equip
+    M14INSERT_AMMO|M14InsertAmmo
+    M14INSERT_AMMO_START|M14InsertAmmoStart
+    M14INSERT_AMMO_STOP|M14InsertAmmoStop
+    M14JAM|M14Jam
+    M14RACK|M14Rack
+    M14SHOOT|M14Shoot
+    M14UN_EQUIP|M14UnEquip
+    M16AIM_RELEASE|M16AimRelease
+    M16BREAK|M16Break
+    M16BRING_TO_BEAR|M16BringToBear
+    M16CARTRIDGE_FALL|M16CartridgeFall
+    M16DROP|M16Drop
+    M16EJECT_AMMO|M16EjectAmmo
+    M16EJECT_AMMO_START|M16EjectAmmoStart
+    M16EJECT_AMMO_STOP|M16EjectAmmoStop
+    M16EQUIP|M16Equip
+    M16INSERT_AMMO|M16InsertAmmo
+    M16INSERT_AMMO_START|M16InsertAmmoStart
+    M16INSERT_AMMO_STOP|M16InsertAmmoStop
+    M16JAM|M16Jam
+    M16RACK|M16Rack
+    M16SHOOT|M16Shoot
+    M16SHOOT_FULL_AUTO|M16ShootFullAuto
+    M16UN_EQUIP|M16UnEquip
+    M1911AIM_RELEASE|M1911AimRelease
+    M1911BREAK|M1911Break
+    M1911BRING_TO_BEAR|M1911BringToBear
+    M1911CARTRIDGE_FALL|M1911CartridgeFall
+    M1911DROP|M1911Drop
+    M1911EJECT_AMMO|M1911EjectAmmo
+    M1911EJECT_AMMO_START|M1911EjectAmmoStart
+    M1911EJECT_AMMO_STOP|M1911EjectAmmoStop
+    M1911EQUIP|M1911Equip
+    M1911INSERT_AMMO|M1911InsertAmmo
+    M1911INSERT_AMMO_START|M1911InsertAmmoStart
+    M1911INSERT_AMMO_STOP|M1911InsertAmmoStop
+    M1911JAM|M1911Jam
+    M1911RACK|M1911Rack
+    M1911SHOOT|M1911Shoot
+    M1911UN_EQUIP|M1911UnEquip
+    M36AIM_RELEASE|M36AimRelease
+    M36BREAK|M36Break
+    M36BRING_TO_BEAR|M36BringToBear
+    M36CARTRIDGE_FALL|M36CartridgeFall
+    M36DROP|M36Drop
+    M36EJECT_AMMO|M36EjectAmmo
+    M36EJECT_AMMO_START|M36EjectAmmoStart
+    M36EJECT_AMMO_STOP|M36EjectAmmoStop
+    M36EQUIP|M36Equip
+    M36INSERT_AMMO|M36InsertAmmo
+    M36INSERT_AMMO_START|M36InsertAmmoStart
+    M36INSERT_AMMO_STOP|M36InsertAmmoStop
+    M36JAM|M36Jam
+    M36SHOOT|M36Shoot
+    M36UN_EQUIP|M36UnEquip
+    M625AIM_RELEASE|M625AimRelease
+    M625BREAK|M625Break
+    M625BRING_TO_BEAR|M625BringToBear
+    M625CARTRIDGE_FALL|M625CartridgeFall
+    M625DROP|M625Drop
+    M625EJECT_AMMO|M625EjectAmmo
+    M625EJECT_AMMO_START|M625EjectAmmoStart
+    M625EJECT_AMMO_STOP|M625EjectAmmoStop
+    M625EQUIP|M625Equip
+    M625INSERT_AMMO|M625InsertAmmo
+    M625INSERT_AMMO_START|M625InsertAmmoStart
+    M625INSERT_AMMO_STOP|M625InsertAmmoStop
+    M625JAM|M625Jam
+    M625SHOOT|M625Shoot
+    M625UN_EQUIP|M625UnEquip
+    M9AIM_RELEASE|M9AimRelease
+    M9BREAK|M9Break
+    M9BRING_TO_BEAR|M9BringToBear
+    M9CARTRIDGE_FALL|M9CartridgeFall
+    M9DROP|M9Drop
+    M9EJECT_AMMO|M9EjectAmmo
+    M9EJECT_AMMO_START|M9EjectAmmoStart
+    M9EJECT_AMMO_STOP|M9EjectAmmoStop
+    M9EQUIP|M9Equip
+    M9INSERT_AMMO|M9InsertAmmo
+    M9INSERT_AMMO_START|M9InsertAmmoStart
+    M9INSERT_AMMO_STOP|M9InsertAmmoStop
+    M9JAM|M9Jam
+    M9RACK|M9Rack
+    M9SHOOT|M9Shoot
+    M9UN_EQUIP|M9UnEquip
+    MACE_BASEBALL_BAT_BREAK|MaceBaseballBatBreak
+    MACE_BASEBALL_BAT_DROP|MaceBaseballBatDrop
+    MACE_BASEBALL_BAT_EQUIP|MaceBaseballBatEquip
+    MACE_BASEBALL_BAT_HIT|MaceBaseballBatHit
+    MACE_BASEBALL_BAT_SWING|MaceBaseballBatSwing
+    MACE_BASEBALL_BAT_UNEQUIP|MaceBaseballBatUnEquip
+    MACE_BREAK|MaceBreak
+    MACE_DROP|MaceDrop
+    MACE_EQUIP|MaceEquip
+    MACE_HIT|MaceHit
+    MACE_STONE_BREAK|MaceStoneBreak
+    MACE_STONE_DROP|MaceStoneDrop
+    MACE_STONE_EQUIP|MaceStoneEquip
+    MACE_STONE_HIT|MaceStoneHit
+    MACE_STONE_LONG_BREAK|MaceStoneLongBreak
+    MACE_STONE_LONG_DROP|MaceStoneLongDrop
+    MACE_STONE_LONG_EQUIP|MaceStoneLongEquip
+    MACE_STONE_LONG_UNEQUIP|MaceStoneLongUnEquip
+    MACE_STONE_LONG_HIT|MaceStoneLongHit
+    MACE_STONE_LONG_SWING|MaceStoneLongSwing
+    MACE_STONE_SWING|MaceStoneSwing
+    MACE_STONE_UNEQUIP|MaceStoneUnEquip
+    MACE_SWING|MaceSwing
+    MACE_UNEQUIP|MaceUnEquip
+    MACHETE_BREAK|MacheteBreak
+    MACHETE_DROP|MacheteDrop
+    MACHETE_EQUIP|MacheteEquip
+    MACHETE_HIT|MacheteHit
+    MACHETE_SWING|MacheteSwing
+    MACHETE_UNEQUIP|MacheteUnEquip
+    MAGAZINE_EJECT_AMMO|MagazineEjectAmmo
+    MAGAZINE_EJECT_AMMO_START|MagazineEjectAmmoStart
+    MAGAZINE_EJECT_AMMO_STOP|MagazineEjectAmmoStop
+    MAGAZINE_INSERT_AMMO|MagazineInsertAmmo
+    MAGAZINE_INSERT_AMMO_START|MagazineInsertAmmoStart
+    MAGAZINE_INSERT_AMMO_STOP|MagazineInsertAmmoStop
+    MAGNUM_AIM_RELEASE|MagnumAimRelease
+    MAGNUM_BREAK|MagnumBreak
+    MAGNUM_BRING_TO_BEAR|MagnumBringToBear
+    MAGNUM_CARTRIDGE_FALL|MagnumCartridgeFall
+    MAGNUM_DROP|MagnumDrop
+    MAGNUM_EJECT_AMMO|MagnumEjectAmmo
+    MAGNUM_EJECT_AMMO_START|MagnumEjectAmmoStart
+    MAGNUM_EJECT_AMMO_STOP|MagnumEjectAmmoStop
+    MAGNUM_EQUIP|MagnumEquip
+    MAGNUM_INSERT_AMMO|MagnumInsertAmmo
+    MAGNUM_INSERT_AMMO_START|MagnumInsertAmmoStart
+    MAGNUM_INSERT_AMMO_STOP|MagnumInsertAmmoStop
+    MAGNUM_JAM|MagnumJam
+    MAGNUM_SHOOT|MagnumShoot
+    MAGNUM_UN_EQUIP|MagnumUnEquip
+    MAILBOX_LARGE_CLOSE|MailboxLargeClose
+    MAILBOX_LARGE_OPEN|MailboxLargeOpen
+    MAILBOX_LARGE_TRANSFER_ITEM|MailboxLargeTransferItem
+    MAILBOX_SMALL_CLOSE|MailboxSmallClose
+    MAILBOX_SMALL_OPEN|MailboxSmallOpen
+    MAILBOX_SMALL_TRANSFER_ITEM|MailboxSmallTransferItem
+    MAKE_CHUM_BASE|MakeChumBase
+    MAKE_COFFEE|MakeCoffee
+    MAKE_FIRE_NOTCHED_PLANK|MakeFireNotchedPlank
+    MAKE_PLASTER|MakePlaster
+    MALE_BEING_EATEN_DEATH|MaleBeingEatenDeath
+    MALE_ZOMBIE_BITE_A|MaleZombieBiteA
+    MALE_ZOMBIE_BITE_B|MaleZombieBiteB
+    MALE_ZOMBIE_BITE_C|MaleZombieBiteC
+    MALE_ZOMBIE_SPRINTER_BITE_A|MaleZombieSprinterBiteA
+    MALE_ZOMBIE_SPRINTER_BITE_B|MaleZombieSprinterBiteB
+    MALE_ZOMBIE_SPRINTER_VOICE_A|MaleZombieSprinterVoiceA
+    MALE_ZOMBIE_SPRINTER_VOICE_B|MaleZombieSprinterVoiceB
+    MALE_ZOMBIE_VOICE_A|MaleZombieVoiceA
+    MALE_ZOMBIE_VOICE_B|MaleZombieVoiceB
+    MALE_ZOMBIE_VOICE_C|MaleZombieVoiceC
+    MANNEQUIN_TRANSFER_ITEM|MannequinTransferItem
+    MAP_ADD_NOTE|MapAddNote
+    MAP_ADD_SYMBOL|MapAddSymbol
+    MAP_CLOSE|MapClose
+    MAP_OPEN|MapOpen
+    MAP_REMOVE_MARKING|MapRemoveMarking
+    MEAT_CLEAVER_BREAK|MeatCleaverBreak
+    MEAT_CLEAVER_DROP|MeatCleaverDrop
+    MEAT_CLEAVER_EQUIP|MeatCleaverEquip
+    MEAT_CLEAVER_HIT|MeatCleaverHit
+    MEAT_CLEAVER_SWING|MeatCleaverSwing
+    MEAT_CLEAVER_UNEQUIP|MeatCleaverUnEquip
+    MEGAPHONE_EQUIP|MegaphoneEquip
+    MEGAPHONE_UN_EQUIP|MegaphoneUnEquip
+    METALWORKING_CHISEL_BREAK|MetalworkingChiselBreak
+    METALWORKING_CHISEL_DROP|MetalworkingChiselDrop
+    METALWORKING_CHISEL_EQUIP|MetalworkingChiselEquip
+    METALWORKING_CHISEL_HIT|MetalworkingChiselHit
+    METALWORKING_CHISEL_SWING|MetalworkingChiselSwing
+    METALWORKING_CHISEL_UNEQUIP|MetalworkingChiselUnEquip
+    METALWORKING_PUNCH_BREAK|MetalworkingPunchBreak
+    METALWORKING_PUNCH_DROP|MetalworkingPunchDrop
+    METALWORKING_PUNCH_EQUIP|MetalworkingPunchEquip
+    METALWORKING_PUNCH_HIT|MetalworkingPunchHit
+    METALWORKING_PUNCH_SWING|MetalworkingPunchSwing
+    METALWORKING_PUNCH_UNEQUIP|MetalworkingPunchUnEquip
+    METAL_BAR_BREAK|MetalBarBreak
+    METAL_BAR_BROKEN_BREAK|MetalBarBrokenBreak
+    METAL_BAR_BROKEN_DROP|MetalBarBrokenDrop
+    METAL_BAR_BROKEN_EQUIP|MetalBarBrokenEquip
+    METAL_BAR_BROKEN_HIT|MetalBarBrokenHit
+    METAL_BAR_BROKEN_SWING|MetalBarBrokenSwing
+    METAL_BAR_BROKEN_UNEQUIP|MetalBarBrokenUnEquip
+    METAL_BAR_DROP|MetalBarDrop
+    METAL_BAR_EQUIP|MetalBarEquip
+    METAL_BAR_HIT|MetalBarHit
+    METAL_BAR_SWING|MetalBarSwing
+    METAL_BAR_UNEQUIP|MetalBarUnEquip
+    METAL_BASEBALL_BAT_BREAK|MetalBaseballBatBreak
+    METAL_BASEBALL_BAT_DROP|MetalBaseballBatDrop
+    METAL_BASEBALL_BAT_EQUIP|MetalBaseballBatEquip
+    METAL_BASEBALL_BAT_HIT|MetalBaseballBatHit
+    METAL_BASEBALL_BAT_SAW_BLADE_BREAK|MetalBaseballBatSawBladeBreak
+    METAL_BASEBALL_BAT_SAW_BLADE_DROP|MetalBaseballBatSawBladeDrop
+    METAL_BASEBALL_BAT_SAW_BLADE_EQUIP|MetalBaseballBatSawBladeEquip
+    METAL_BASEBALL_BAT_SAW_BLADE_HIT|MetalBaseballBatSawBladeHit
+    METAL_BASEBALL_BAT_SAW_BLADE_SWING|MetalBaseballBatSawBladeSwing
+    METAL_BASEBALL_BAT_SAW_BLADE_UNEQUIP|MetalBaseballBatSawBladeUnEquip
+    METAL_BASEBALL_BAT_SWING|MetalBaseballBatSwing
+    METAL_BASEBALL_BAT_UNEQUIP|MetalBaseballBatUnEquip
+    METAL_DOOR_BLOCKED|MetalDoorBlocked
+    METAL_DOOR_BREAK|MetalDoorBreak
+    METAL_DOOR_CLOSE|MetalDoorClose
+    METAL_DOOR_LOCK|MetalDoorLock
+    METAL_DOOR_LOCKED|MetalDoorLocked
+    METAL_DOOR_OPEN|MetalDoorOpen
+    METAL_DOOR_UNLOCK|MetalDoorUnlock
+    METAL_DRUM_ADD_LOGS|MetalDrumAddLogs
+    METAL_DRUM_EMPTY_WATER|MetalDrumEmptyWater
+    METAL_DRUM_REMOVE_LOGS|MetalDrumRemoveLogs
+    METAL_GATE_BLOCKED|MetalGateBlocked
+    METAL_GATE_BREAK|MetalGateBreak
+    METAL_GATE_CLOSE|MetalGateClose
+    METAL_GATE_LOCK|MetalGateLock
+    METAL_GATE_LOCKED|MetalGateLocked
+    METAL_GATE_OPEN|MetalGateOpen
+    METAL_GATE_UNLOCK|MetalGateUnlock
+    METAL_PIPE_BREAK|MetalPipeBreak
+    METAL_PIPE_DROP|MetalPipeDrop
+    METAL_PIPE_EQUIP|MetalPipeEquip
+    METAL_PIPE_HIT|MetalPipeHit
+    METAL_PIPE_SWING|MetalPipeSwing
+    METAL_PIPE_UNEQUIP|MetalPipeUnEquip
+    METAL_POLE_GATE_BLOCKED|MetalPoleGateBlocked
+    METAL_POLE_GATE_BREAK|MetalPoleGateBreak
+    METAL_POLE_GATE_CLOSE|MetalPoleGateClose
+    METAL_POLE_GATE_DOUBLE_BLOCKED|MetalPoleGateDoubleBlocked
+    METAL_POLE_GATE_DOUBLE_BREAK|MetalPoleGateDoubleBreak
+    METAL_POLE_GATE_DOUBLE_CLOSE|MetalPoleGateDoubleClose
+    METAL_POLE_GATE_DOUBLE_LOCK|MetalPoleGateDoubleLock
+    METAL_POLE_GATE_DOUBLE_LOCKED|MetalPoleGateDoubleLocked
+    METAL_POLE_GATE_DOUBLE_OPEN|MetalPoleGateDoubleOpen
+    METAL_POLE_GATE_DOUBLE_UNLOCK|MetalPoleGateDoubleUnlock
+    METAL_POLE_GATE_LOCK|MetalPoleGateLock
+    METAL_POLE_GATE_LOCKED|MetalPoleGateLocked
+    METAL_POLE_GATE_OPEN|MetalPoleGateOpen
+    METAL_POLE_GATE_SMALL_BLOCKED|MetalPoleGateSmallBlocked
+    METAL_POLE_GATE_SMALL_BREAK|MetalPoleGateSmallBreak
+    METAL_POLE_GATE_SMALL_CLOSE|MetalPoleGateSmallClose
+    METAL_POLE_GATE_SMALL_LOCK|MetalPoleGateSmallLock
+    METAL_POLE_GATE_SMALL_LOCKED|MetalPoleGateSmallLocked
+    METAL_POLE_GATE_SMALL_OPEN|MetalPoleGateSmallOpen
+    METAL_POLE_GATE_SMALL_UNLOCK|MetalPoleGateSmallUnlock
+    METAL_POLE_GATE_UNLOCK|MetalPoleGateUnlock
+    META_ASSAULT_RIFLE_1|MetaAssaultRifle1
+    META_DOG_BARK|MetaDogBark
+    META_OWL|MetaOwl
+    META_PISTOL_1|MetaPistol1
+    META_PISTOL_2|MetaPistol2
+    META_PISTOL_3|MetaPistol3
+    META_SCREAM|MetaScream
+    META_SHOTGUN_1|MetaShotgun1
+    META_WOLF_HOWL|MetaWolfHowl
+    MICROWAVE_COOKING_METAL|MicrowaveCookingMetal
+    MICROWAVE_DOOR_CLOSE|MicrowaveDoorClose
+    MICROWAVE_DOOR_OPEN|MicrowaveDoorOpen
+    MICROWAVE_RUNNING|MicrowaveRunning
+    MICROWAVE_TIMER_EXPIRED|MicrowaveTimerExpired
+    MICROWAVE_TRANSFER_ITEM|MicrowaveTransferItem
+    MILITARY_TENT_SMALL_AMBIENCE|MilitaryTentSmallAmbiance
+    MILITARY_TENT_LARGE_AMBIENCE|MilitaryTentLargeAmbiance
+    MILK_ANIMAL|MilkAnimal
+    MOLOTOV_COCKTAIL_EQUIP|MolotovCocktailEquip
+    MOLOTOV_COCKTAIL_EXPLODE|MolotovCocktailExplode
+    MOLOTOV_COCKTAIL_THROW|MolotovCocktailThrow
+    MOLOTOV_COCKTAIL_UNEQUIP|MolotovCocktailUnEquip
+    MSR700AIM_RELEASE|MSR700AimRelease
+    MSR700BREAK|MSR700Break
+    MSR700BRING_TO_BEAR|MSR700BringToBear
+    MSR700CARTRIDGE_FALL|MSR700CartridgeFall
+    MSR700DROP|MSR700Drop
+    MSR700EJECT_AMMO|MSR700EjectAmmo
+    MSR700EJECT_AMMO_START|MSR700EjectAmmoStart
+    MSR700EJECT_AMMO_STOP|MSR700EjectAmmoStop
+    MSR700EQUIP|MSR700Equip
+    MSR700INSERT_AMMO|MSR700InsertAmmo
+    MSR700INSERT_AMMO_START|MSR700InsertAmmoStart
+    MSR700INSERT_AMMO_STOP|MSR700InsertAmmoStop
+    MSR700JAM|MSR700Jam
+    MSR700RACK|MSR700Rack
+    MSR700SHOOT|MSR700Shoot
+    MSR700UN_EQUIP|MSR700UnEquip
+    MSR788AIM_RELEASE|MSR788AimRelease
+    MSR788BREAK|MSR788Break
+    MSR788BRING_TO_BEAR|MSR788BringToBear
+    MSR788CARTRIDGE_FALL|MSR788CartridgeFall
+    MSR788DROP|MSR788Drop
+    MSR788EJECT_AMMO|MSR788EjectAmmo
+    MSR788EJECT_AMMO_START|MSR788EjectAmmoStart
+    MSR788EJECT_AMMO_STOP|MSR788EjectAmmoStop
+    MSR788EQUIP|MSR788Equip
+    MSR788INSERT_AMMO|MSR788InsertAmmo
+    MSR788INSERT_AMMO_START|MSR788InsertAmmoStart
+    MSR788INSERT_AMMO_STOP|MSR788InsertAmmoStop
+    MSR788JAM|MSR788Jam
+    MSR788RACK|MSR788Rack
+    MSR788SHOOT|MSR788Shoot
+    MSR788UN_EQUIP|MSR788UnEquip
+    MULTITOOL_BREAK|MultitoolBreak
+    MULTITOOL_DROP|MultitoolDrop
+    MULTITOOL_EQUIP|MultitoolEquip
+    MULTITOOL_HIT|MultitoolHit
+    MULTITOOL_STAB|MultitoolStab
+    MULTITOOL_SWING|MultitoolSwing
+    MULTITOOL_UNEQUIP|MultitoolUnEquip
+    MUSIC_COMBINED|MusicCombined
+    NAIL_SPIKED_BROKEN_WOODEN_STICK_BREAK|NailSpikedBrokenWoodenStickBreak
+    NAIL_SPIKED_BROKEN_WOODEN_STICK_DROP|NailSpikedBrokenWoodenStickDrop
+    NAIL_SPIKED_BROKEN_WOODEN_STICK_EQUIP|NailSpikedBrokenWoodenStickEquip
+    NAIL_SPIKED_BROKEN_WOODEN_STICK_HIT|NailSpikedBrokenWoodenStickHit
+    NAIL_SPIKED_BROKEN_WOODEN_STICK_SWING|NailSpikedBrokenWoodenStickSwing
+    NAIL_SPIKED_BROKEN_WOODEN_STICK_UNEQUIP|NailSpikedBrokenWoodenStickUnEquip
+    NAIL_SPIKED_FIELD_HOCKEY_STICK_BREAK|NailSpikedFieldHockeyStickBreak
+    NAIL_SPIKED_FIELD_HOCKEY_STICK_DROP|NailSpikedFieldHockeyStickDrop
+    NAIL_SPIKED_FIELD_HOCKEY_STICK_EQUIP|NailSpikedFieldHockeyStickEquip
+    NAIL_SPIKED_FIELD_HOCKEY_STICK_HIT|NailSpikedFieldHockeyStickHit
+    NAIL_SPIKED_FIELD_HOCKEY_STICK_SWING|NailSpikedFieldHockeyStickSwing
+    NAIL_SPIKED_FIELD_HOCKEY_STICK_UNEQUIP|NailSpikedFieldHockeyStickUnEquip
+    NAIL_SPIKED_SHORT_BAT_BREAK|NailSpikedShortBatBreak
+    NAIL_SPIKED_SHORT_BAT_DROP|NailSpikedShortBatDrop
+    NAIL_SPIKED_SHORT_BAT_EQUIP|NailSpikedShortBatEquip
+    NAIL_SPIKED_SHORT_BAT_HIT|NailSpikedShortBatHit
+    NAIL_SPIKED_SHORT_BAT_SWING|NailSpikedShortBatSwing
+    NAIL_SPIKED_SHORT_BAT_UNEQUIP|NailSpikedShortBatUnEquip
+    NAIL_SPIKED_WOODEN_STICK_BREAK|NailSpikedWoodenStickBreak
+    NAIL_SPIKED_WOODEN_STICK_DROP|NailSpikedWoodenStickDrop
+    NAIL_SPIKED_WOODEN_STICK_EQUIP|NailSpikedWoodenStickEquip
+    NAIL_SPIKED_WOODEN_STICK_HIT|NailSpikedWoodenStickHit
+    NAIL_SPIKED_WOODEN_STICK_SWING|NailSpikedWoodenStickSwing
+    NAIL_SPIKED_WOODEN_STICK_UNEQUIP|NailSpikedWoodenStickUnEquip
+    NAIL_SPIKE_CUDGEL_BREAK|NailSpikeCudgelBreak
+    NAIL_SPIKE_CUDGEL_DROP|NailSpikeCudgelDrop
+    NAIL_SPIKE_CUDGEL_EQUIP|NailSpikeCudgelEquip
+    NAIL_SPIKE_CUDGEL_HIT|NailSpikeCudgelHit
+    NAIL_SPIKE_CUDGEL_SWING|NailSpikeCudgelSwing
+    NAIL_SPIKE_CUDGEL_UNEQUIP|NailSpikeCudgelUnEquip
+    NAIL_SPIKE_HANDLE_BREAK|NailSpikeHandleBreak
+    NAIL_SPIKE_HANDLE_DROP|NailSpikeHandleDrop
+    NAIL_SPIKE_HANDLE_EQUIP|NailSpikeHandleEquip
+    NAIL_SPIKE_HANDLE_HIT|NailSpikeHandleHit
+    NAIL_SPIKE_HANDLE_SWING|NailSpikeHandleSwing
+    NAIL_SPIKE_HANDLE_UNEQUIP|NailSpikeHandleUnEquip
+    NAIL_SPIKE_TREE_BRANCH_BREAK|NailSpikeTreeBranchBreak
+    NAIL_SPIKE_TREE_BRANCH_DROP|NailSpikeTreeBranchDrop
+    NAIL_SPIKE_TREE_BRANCH_EQUIP|NailSpikeTreeBranchEquip
+    NAIL_SPIKE_TREE_BRANCH_HIT|NailSpikeTreeBranchHit
+    NAIL_SPIKE_TREE_BRANCH_SWING|NailSpikeTreeBranchSwing
+    NAIL_SPIKE_TREE_BRANCH_UNEQUIP|NailSpikeTreeBranchUnEquip
+    NECK_BITE|NeckBite
+    NEON_LIGHT_AMBIANCE|NeonLightAmbiance
+    NEON_SIGN_AMBIANCE|NeonSignAmbiance
+    NIGHTSTICK_BREAK|NightstickBreak
+    NIGHTSTICK_DROP|NightstickDrop
+    NIGHTSTICK_EQUIP|NightstickEquip
+    NIGHTSTICK_HIT|NightstickHit
+    NIGHTSTICK_SWING|NightstickSwing
+    NIGHTSTICK_UNEQUIP|NightstickUnEquip
+    NOISE_GENERATOR_ACTIVATE|NoiseGeneratorActivate
+    NOISE_MAKER_ACTIVATE|NoiseMakerActivate
+    NOISE_MAKER_EQUIP|NoiseMakerEquip
+    NOISE_MAKER_THROW|NoiseMakerThrow
+    NOISE_MAKER_UNEQUIP|NoiseMakerUnEquip
+    NULL|null
+    OLD_GENERATOR_ADD_FUEL|OldGeneratorAddFuel
+    OLD_GENERATOR_BACKFIRE|OldGeneratorBackfire
+    OLD_GENERATOR_CONNECT|OldGeneratorConnect
+    OLD_GENERATOR_FAILED_TO_START|OldGeneratorFailedToStart
+    OLD_GENERATOR_LOOP|OldGeneratorLoop
+    OLD_GENERATOR_REPAIR|OldGeneratorRepair
+    OLD_GENERATOR_STARTING|OldGeneratorStarting
+    OLD_GENERATOR_STOPPING|OldGeneratorStopping
+    OLD_TIN_OPENER_BREAK|OldTinOpenerBreak
+    OLD_TIN_OPENER_DROP|OldTinOpenerDrop
+    OLD_TIN_OPENER_EQUIP|OldTinOpenerEquip
+    OLD_TIN_OPENER_HIT|OldTinOpenerHit
+    OLD_TIN_OPENER_SWING|OldTinOpenerSwing
+    OLD_TIN_OPENER_UNEQUIP|OldTinOpenerUnEquip
+    OPEN_AMMUNITION_BOX|OpenAmmunitionBox
+    OPEN_BAG|OpenBag
+    OPEN_BEER_BOTTLE|OpenBeerBottle
+    OPEN_BIOHAZARD_CONTAINER|OpenBiohazardContainer
+    OPEN_BOOK|OpenBook
+    OPEN_BOTTLE|OpenBottle
+    OPEN_BRIEFCASE|OpenBriefcase
+    OPEN_BULKY_CONTAINER|OpenBulkyContainer
+    OPEN_BULKY_PROTECTIVE_CONTAINER|OpenBulkyProtectiveContainer
+    OPEN_BULLETS_BANDOLIER|OpenBulletsBandolier
+    OPEN_CAN|OpenCan
+    OPEN_CANNED_FOOD|OpenCannedFood
+    OPEN_CANNED_FOOD_WITH_CAN_OPENER|OpenCannedFoodWithCanOpener
+    OPEN_CANNED_FOOD_WITH_KNIFE|OpenCannedFoodWithKnife
+    OPEN_CANNED_FOOD_WITH_TAB|OpenCannedFoodWithTab
+    OPEN_CARGO_VEST|OpenCargoVest
+    OPEN_CHINESE_TAKEOUT_BOX|OpenChineseTakeoutBox
+    OPEN_CLOTH_GUN_CASE|OpenClothGunCase
+    OPEN_COOKIE_JAR|OpenCookieJar
+    OPEN_COOKIE_JAR_TEDDY|OpenCookieJarTeddy
+    OPEN_COOLER|OpenCooler
+    OPEN_FABRIC_POUCH|OpenFabricPouch
+    OPEN_FIRST_AID_KIT_CAMPING|OpenFirstAidKitCamping
+    OPEN_FIRST_AID_KIT_MILITARY|OpenFirstAidKitMilitary
+    OPEN_FIRST_AID_MILITARY|OpenFirstAidMilitary
+    OPEN_FRIDGE|OpenFridge
+    OPEN_FRIDGE_SLIDING|OpenFridgeSliding
+    OPEN_HALLOWEEN_BUCKET|OpenHalloweenBucket
+    OPEN_HAT_BOX|OpenHatBox
+    OPEN_HIDE_FANNY_PACK|OpenHideFannyPack
+    OPEN_HOLLOW_BOOK|OpenHollowBook
+    OPEN_HUMIDOR|OpenHumidor
+    OPEN_HYDRATION_PACK|OpenHydrationPack
+    OPEN_INSTRUMENT_CASE_LARGE|OpenInstrumentCaseLarge
+    OPEN_INSTRUMENT_CASE_SMALL|OpenInstrumentCaseSmall
+    OPEN_KEY_RING|OpenKeyRing
+    OPEN_LEATHER_BAG|OpenLeatherBag
+    OPEN_MAGAZINE|OpenMagazine
+    OPEN_MAKEUP_CASE|OpenMakeupCase
+    OPEN_MEDIUM_PLASTIC_BOX|OpenMediumPlasticBox
+    OPEN_METAL_TOOLBOX|OpenMetalToolbox
+    OPEN_PAPER_BAG|OpenPaperBag
+    OPEN_PARCEL_LARGE|OpenParcelLarge
+    OPEN_PARCEL_MEDIUM|OpenParcelMedium
+    OPEN_PARCEL_SMALL|OpenParcelSmall
+    OPEN_PENCIL_CASE|OpenPencilCase
+    OPEN_PHOTO_ALBUM|OpenPhotoAlbum
+    OPEN_PLASTIC_BAG|OpenPlasticBag
+    OPEN_POUCH|OpenPouch
+    OPEN_PRESENT_LARGE|OpenPresentLarge
+    OPEN_PRESENT_MEDIUM|OpenPresentMedium
+    OPEN_PRESENT_SMALL|OpenPresentSmall
+    OPEN_PRODUCE_BOX_LARGE|OpenProduceBoxLarge
+    OPEN_PRODUCE_BOX_MEDIUM|OpenProduceBoxMedium
+    OPEN_PRODUCE_BOX_SMALL|OpenProduceBoxSmall
+    OPEN_PROTECTIVE_CASE_LARGE|OpenProtectiveCaseLarge
+    OPEN_PROTECTIVE_CASE_MEDIUM|OpenProtectiveCaseMedium
+    OPEN_PROTECTIVE_CASE_SMALL|OpenProtectiveCaseSmall
+    OPEN_SACK|OpenSack
+    OPEN_SATCHEL|OpenSatchel
+    OPEN_SATCHEL_FISHING|OpenSatchelFishing
+    OPEN_SATCHEL_MAIL|OpenSatchelMail
+    OPEN_SATCHEL_MEDICAL|OpenSatchelMedical
+    OPEN_SATCHEL_MILITARY|OpenSatchelMilitary
+    OPEN_SEED_PACKET|OpenSeedPacket
+    OPEN_SHEET_SLING_BAG|OpenSheetSlingBag
+    OPEN_SHELLS_BANDOLIER|OpenShellsBandolier
+    OPEN_SHOE_BOX|OpenShoeBox
+    OPEN_SHOULDER_HOLSTER|OpenShoulderHolster
+    OPEN_SMALL_METAL_BOX|OpenSmallMetalBox
+    OPEN_SMALL_WOODEN_BOX|OpenSmallWoodenBox
+    OPEN_STYROFOAM_TAKEOUT_BOX|OpenStyrofoamTakeoutBox
+    OPEN_SUITCASE|OpenSuitcase
+    OPEN_TOOL_ROLL_FABRIC|OpenToolRollFabric
+    OPEN_TOOL_ROLL_LEATHER|OpenToolRollLeather
+    OPEN_TOTE_BAG|OpenToteBag
+    OPEN_WALLET|OpenWallet
+    OPEN_WALL_AMBIENCE|OpenWallAmbience
+    OPEN_WICKER_BASKET|OpenWickerBasket
+    OPEN_WINDOW|OpenWindow
+    OPEN_WINE|OpenWine
+    PAGE_FLIP_BOOK|PageFlipBook
+    PAGE_FLIP_MAGAZINE|PageFlipMagazine
+    PAINTING|Painting
+    PAY_PHONE_AMBIANCE|PayPhoneAmbiance
+    PEN_BREAK|PenBreak
+    PEN_DROP|PenDrop
+    PEN_EQUIP|PenEquip
+    PEN_HIT|PenHit
+    PEN_SWING|PenSwing
+    PEN_UNEQUIP|PenUnEquip
+    PET_ANIMAL_BOAR|PetAnimalBoar
+    PET_ANIMAL_BULL|PetAnimalBull
+    PET_ANIMAL_CALF|PetAnimalCalf
+    PET_ANIMAL_CHICK|PetAnimalChick
+    PET_ANIMAL_CHICKEN|PetAnimalChicken
+    PET_ANIMAL_COW|PetAnimalCow
+    PET_ANIMAL_LAMB|PetAnimalLamb
+    PET_ANIMAL_PIG|PetAnimalPig
+    PET_ANIMAL_PIGLET|PetAnimalPiglet
+    PET_ANIMAL_SHEEP|PetAnimalSheep
+    PET_ANIMAL_TURKEY|PetAnimalTurkey
+    PICK_AXE_BREAK|PickAxeBreak
+    PICK_AXE_DROP|PickAxeDrop
+    PICK_AXE_EQUIP|PickAxeEquip
+    PICK_AXE_HANDLE_BREAK|PickAxeHandleBreak
+    PICK_AXE_HANDLE_DROP|PickAxeHandleDrop
+    PICK_AXE_HANDLE_EQUIP|PickAxeHandleEquip
+    PICK_AXE_HANDLE_HIT|PickAxeHandleHit
+    PICK_AXE_HANDLE_SWING|PickAxeHandleSwing
+    PICK_AXE_HANDLE_UNEQUIP|PickAxeHandleUnEquip
+    PICK_AXE_UNEQUIP|PickAxeUnEquip
+    PICK_AXE_HIT|PickAxeHit
+    PICK_AXE_SWING|PickAxeSwing
+    PICK_UP_ANIMAL_BABY_RABBIT|PickUpAnimalBabyRabbit
+    PICK_UP_ANIMAL_BABY_RACCOON|PickUpAnimalBabyRaccoon
+    PICK_UP_ANIMAL_CALF|PickUpAnimalCalf
+    PICK_UP_ANIMAL_CHICK|PickUpAnimalChick
+    PICK_UP_ANIMAL_CHICKEN|PickUpAnimalChicken
+    PICK_UP_ANIMAL_COW|PickUpAnimalCow
+    PICK_UP_ANIMAL_DEAD_BABY_RABBIT|PickUpAnimalDeadBabyRabbit
+    PICK_UP_ANIMAL_DEAD_BABY_RACCOON|PickUpAnimalDeadBabyRaccoon
+    PICK_UP_ANIMAL_DEAD_CALF|PickUpAnimalDeadCalf
+    PICK_UP_ANIMAL_DEAD_CHICK|PickUpAnimalDeadChick
+    PICK_UP_ANIMAL_DEAD_CHICKEN|PickUpAnimalDeadChicken
+    PICK_UP_ANIMAL_DEAD_COW|PickUpAnimalDeadCow
+    PICK_UP_ANIMAL_DEAD_DEER|PickUpAnimalDeadDeer
+    PICK_UP_ANIMAL_DEAD_FAWN|PickUpAnimalDeadFawn
+    PICK_UP_ANIMAL_DEAD_LAMB|PickUpAnimalDeadLamb
+    PICK_UP_ANIMAL_DEAD_MOUSE|PickUpAnimalDeadMouse
+    PICK_UP_ANIMAL_DEAD_PIG|PickUpAnimalDeadPig
+    PICK_UP_ANIMAL_DEAD_PIGLET|PickUpAnimalDeadPiglet
+    PICK_UP_ANIMAL_DEAD_RABBIT|PickUpAnimalDeadRabbit
+    PICK_UP_ANIMAL_DEAD_RACCOON|PickUpAnimalDeadRaccoon
+    PICK_UP_ANIMAL_DEAD_RAT|PickUpAnimalDeadRat
+    PICK_UP_ANIMAL_DEAD_SHEEP|PickUpAnimalDeadSheep
+    PICK_UP_ANIMAL_DEAD_TURKEY|PickUpAnimalDeadTurkey
+    PICK_UP_ANIMAL_DEAD_TURKEY_POULT|PickUpAnimalDeadTurkeyPoult
+    PICK_UP_ANIMAL_DEER|PickUpAnimalDeer
+    PICK_UP_ANIMAL_FAWN|PickUpAnimalFawn
+    PICK_UP_ANIMAL_LAMB|PickUpAnimalLamb
+    PICK_UP_ANIMAL_MOUSE|PickUpAnimalMouse
+    PICK_UP_ANIMAL_PIG|PickUpAnimalPig
+    PICK_UP_ANIMAL_PIGLET|PickUpAnimalPiglet
+    PICK_UP_ANIMAL_RABBIT|PickUpAnimalRabbit
+    PICK_UP_ANIMAL_RACCOON|PickUpAnimalRaccoon
+    PICK_UP_ANIMAL_RAT|PickUpAnimalRat
+    PICK_UP_ANIMAL_SHEEP|PickUpAnimalSheep
+    PICK_UP_ANIMAL_TURKEY|PickUpAnimalTurkey
+    PICK_UP_ANIMAL_TURKEY_POULT|PickUpAnimalTurkeyPoult
+    PICK_UP_FISH|PickUpFish
+    PINBALL_MACHINE_AMBIENCE|PinballMachineAmbience
+    PIPE_BOMB_EQUIP|PipeBombEquip
+    PIPE_BOMB_EXPLODE|PipeBombExplode
+    PIPE_BOMB_THROW|PipeBombThrow
+    PIPE_BOMB_UNEQUIP|PipeBombUnEquip
+    PIPE_WRENCH_BREAK|PipeWrenchBreak
+    PIPE_WRENCH_DROP|PipeWrenchDrop
+    PIPE_WRENCH_EQUIP|PipeWrenchEquip
+    PIPE_WRENCH_HIT|PipeWrenchHit
+    PIPE_WRENCH_SWING|PipeWrenchSwing
+    PIPE_WRENCH_UNEQUIP|PipeWrenchUnEquip
+    PISTOL_AIM_RELEASE|PistolAimRelease
+    PISTOL_BREAK|PistolBreak
+    PISTOL_BRING_TO_BEAR|PistolBringToBear
+    PISTOL_CARTRIDGE_FALL|PistolCartridgeFall
+    PISTOL_DROP|PistolDrop
+    PISTOL_EJECT_AMMO|PistolEjectAmmo
+    PISTOL_EJECT_AMMO_START|PistolEjectAmmoStart
+    PISTOL_EJECT_AMMO_STOP|PistolEjectAmmoStop
+    PISTOL_EQUIP|PistolEquip
+    PISTOL_INSERT_AMMO|PistolInsertAmmo
+    PISTOL_INSERT_AMMO_START|PistolInsertAmmoStart
+    PISTOL_INSERT_AMMO_STOP|PistolInsertAmmoStop
+    PISTOL_JAM|PistolJam
+    PISTOL_RACK|PistolRack
+    PISTOL_SHOOT|PistolShoot
+    PISTOL_UN_EQUIP|PistolUnEquip
+    PLACE_FISHING_NET|PlaceFishingNet
+    PLANK_BRAKE_DISC_BREAK|PlankBrakeDiscBreak
+    PLANK_BRAKE_DISC_DROP|PlankBrakeDiscDrop
+    PLANK_BRAKE_DISC_EQUIP|PlankBrakeDiscEquip
+    PLANK_BRAKE_DISC_HIT|PlankBrakeDiscHit
+    PLANK_BRAKE_DISC_SWING|PlankBrakeDiscSwing
+    PLANK_BRAKE_DISC_UNEQUIP|PlankBrakeDiscUnEquip
+    PLANK_BREAK|PlankBreak
+    PLANK_BROKEN_BREAK|PlankBrokenBreak
+    PLANK_BROKEN_DROP|PlankBrokenDrop
+    PLANK_BROKEN_EQUIP|PlankBrokenEquip
+    PLANK_BROKEN_HIT|PlankBrokenHit
+    PLANK_BROKEN_NAILS_BREAK|PlankBrokenNailsBreak
+    PLANK_BROKEN_NAILS_DROP|PlankBrokenNailsDrop
+    PLANK_BROKEN_NAILS_EQUIP|PlankBrokenNailsEquip
+    PLANK_BROKEN_NAILS_HIT|PlankBrokenNailsHit
+    PLANK_BROKEN_NAILS_SWING|PlankBrokenNailsSwing
+    PLANK_BROKEN_NAILS_UNEQUIP|PlankBrokenNailsUnEquip
+    PLANK_BROKEN_SWING|PlankBrokenSwing
+    PLANK_BROKEN_UNEQUIP|PlankBrokenUnEquip
+    PLANK_DROP|PlankDrop
+    PLANK_EQUIP|PlankEquip
+    PLANK_HIT|PlankHit
+    PLANK_SAW_BLADE_BREAK|PlankSawBladeBreak
+    PLANK_SAW_BLADE_DROP|PlankSawBladeDrop
+    PLANK_SAW_BLADE_EQUIP|PlankSawBladeEquip
+    PLANK_SAW_BLADE_HIT|PlankSawBladeHit
+    PLANK_SAW_BLADE_SWING|PlankSawBladeSwing
+    PLANK_SAW_BLADE_UNEQUIP|PlankSawBladeUnEquip
+    PLANK_SWING|PlankSwing
+    PLANK_UNEQUIP|PlankUnEquip
+    PLASTERING|Plastering
+    PLAYER_DIED|PlayerDied
+    PLAYING_CARDS_DRAW|PlayingCardsDraw
+    PLAYING_DICE_ROLL_DOUBLE|PlayingDiceRollDouble
+    PLAYING_DICE_ROLL_SINGLE|PlayingDiceRollSingle
+    PLUNGER_BREAK|PlungerBreak
+    PLUNGER_DROP|PlungerDrop
+    PLUNGER_EQUIP|PlungerEquip
+    PLUNGER_HIT|PlungerHit
+    PLUNGER_SPEAR_BREAK|PlungerSpearBreak
+    PLUNGER_SPEAR_DROP|PlungerSpearDrop
+    PLUNGER_SPEAR_EQUIP|PlungerSpearEquip
+    PLUNGER_SPEAR_HIT|PlungerSpearHit
+    PLUNGER_SPEAR_SWING|PlungerSpearSwing
+    PLUNGER_SPEAR_UNEQUIP|PlungerSpearUnEquip
+    PLUNGER_SWING|PlungerSwing
+    PLUNGER_UNEQUIP|PlungerUnEquip
+    POCKET_KNIFE_BREAK|PocketKnifeBreak
+    POCKET_KNIFE_DROP|PocketKnifeDrop
+    POCKET_KNIFE_EQUIP|PocketKnifeEquip
+    POCKET_KNIFE_HIT|PocketKnifeHit
+    POCKET_KNIFE_SWING|PocketKnifeSwing
+    POCKET_KNIFE_UNEQUIP|PocketKnifeUnequip
+    POCKET_WATCH_RINGING|PocketWatchRinging
+    POOLCUE_BREAK|PoolcueBreak
+    POOLCUE_DROP|PoolcueDrop
+    POOLCUE_EQUIP|PoolcueEquip
+    POOLCUE_HIT|PoolcueHit
+    POOLCUE_SWING|PoolcueSwing
+    POOLCUE_UNEQUIP|PoolcueUnEquip
+    POUR_LIQUID_ON_GROUND|PourLiquidOnGround
+    POUR_LIQUID_ON_GROUND_METAL|PourLiquidOnGroundMetal
+    POUR_WATER_INTO_OBJECT|PourWaterIntoObject
+    POUR_WINE_INTO_GLASS|PourWineIntoGlass
+    PRIMITIVE_SCYTHE_BREAK|PrimitiveScytheBreak
+    PRIMITIVE_SCYTHE_DROP|PrimitiveScytheDrop
+    PRIMITIVE_SCYTHE_EQUIP|PrimitiveScytheEquip
+    PRIMITIVE_SCYTHE_HIT|PrimitiveScytheHit
+    PRIMITIVE_SCYTHE_SWING|PrimitiveScytheSwing
+    PRIMITIVE_SCYTHE_UNEQUIP|PrimitiveScytheUnEquip
+    PRISON_METAL_DOOR_BLOCKED|PrisonMetalDoorBlocked
+    PRISON_METAL_DOOR_BREAK|PrisonMetalDoorBreak
+    PRISON_METAL_DOOR_CLOSE|PrisonMetalDoorClose
+    PRISON_METAL_DOOR_LOCK|PrisonMetalDoorLock
+    PRISON_METAL_DOOR_LOCKED|PrisonMetalDoorLocked
+    PRISON_METAL_DOOR_OPEN|PrisonMetalDoorOpen
+    PRISON_METAL_DOOR_UNLOCK|PrisonMetalDoorUnlock
+    PROPANE_BARBECUE_RUNNING|PropaneBarbecueRunning
+    PROPANE_LANTERN_RUNNING|PropaneLanternRunning
+    PUT_DOWN_ANIMAL_BABY_RABBIT|PutDownAnimalBabyRabbit
+    PUT_DOWN_ANIMAL_BABY_RACCOON|PutDownAnimalBabyRaccoon
+    PUT_DOWN_ANIMAL_CALF|PutDownAnimalCalf
+    PUT_DOWN_ANIMAL_CHICK|PutDownAnimalChick
+    PUT_DOWN_ANIMAL_CHICKEN|PutDownAnimalChicken
+    PUT_DOWN_ANIMAL_COW|PutDownAnimalCow
+    PUT_DOWN_ANIMAL_DEAD_BABY_RABBIT|PutDownAnimalDeadBabyRabbit
+    PUT_DOWN_ANIMAL_DEAD_BABY_RACCOON|PutDownAnimalDeadBabyRaccoon
+    PUT_DOWN_ANIMAL_DEAD_CALF|PutDownAnimalDeadCalf
+    PUT_DOWN_ANIMAL_DEAD_CHICK|PutDownAnimalDeadChick
+    PUT_DOWN_ANIMAL_DEAD_CHICKEN|PutDownAnimalDeadChicken
+    PUT_DOWN_ANIMAL_DEAD_COW|PutDownAnimalDeadCow
+    PUT_DOWN_ANIMAL_DEAD_DEER|PutDownAnimalDeadDeer
+    PUT_DOWN_ANIMAL_DEAD_FAWN|PutDownAnimalDeadFawn
+    PUT_DOWN_ANIMAL_DEAD_LAMB|PutDownAnimalDeadLamb
+    PUT_DOWN_ANIMAL_DEAD_MOUSE|PutDownAnimalDeadMouse
+    PUT_DOWN_ANIMAL_DEAD_PIG|PutDownAnimalDeadPig
+    PUT_DOWN_ANIMAL_DEAD_PIGLET|PutDownAnimalDeadPiglet
+    PUT_DOWN_ANIMAL_DEAD_RABBIT|PutDownAnimalDeadRabbit
+    PUT_DOWN_ANIMAL_DEAD_RACCOON|PutDownAnimalDeadRaccoon
+    PUT_DOWN_ANIMAL_DEAD_RAT|PutDownAnimalDeadRat
+    PUT_DOWN_ANIMAL_DEAD_SHEEP|PutDownAnimalDeadSheep
+    PUT_DOWN_ANIMAL_DEAD_TURKEY|PutDownAnimalDeadTurkey
+    PUT_DOWN_ANIMAL_DEAD_TURKEY_POULT|PutDownAnimalDeadTurkeyPoult
+    PUT_DOWN_ANIMAL_DEER|PutDownAnimalDeer
+    PUT_DOWN_ANIMAL_FAWN|PutDownAnimalFawn
+    PUT_DOWN_ANIMAL_LAMB|PutDownAnimalLamb
+    PUT_DOWN_ANIMAL_MOUSE|PutDownAnimalMouse
+    PUT_DOWN_ANIMAL_PIG|PutDownAnimalPig
+    PUT_DOWN_ANIMAL_PIGLET|PutDownAnimalPiglet
+    PUT_DOWN_ANIMAL_RABBIT|PutDownAnimalRabbit
+    PUT_DOWN_ANIMAL_RACCOON|PutDownAnimalRaccoon
+    PUT_DOWN_ANIMAL_RAT|PutDownAnimalRat
+    PUT_DOWN_ANIMAL_SHEEP|PutDownAnimalSheep
+    PUT_DOWN_ANIMAL_TURKEY|PutDownAnimalTurkey
+    PUT_DOWN_ANIMAL_TURKEY_POULT|PutDownAnimalTurkeyPoult
+    PUT_ITEM_IN_BAG|PutItemInBag
+    PUT_ITEM_IN_FRIDGE|PutItemInFridge
+    PYLON_TOWER_AMBIENCE|PylonTowerAmbience
+    RADIATOR_AMBIANCE|RadiatorAmbiance
+    RADIO_BUTTON|RadioButton
+    RADIO_STATIC|RadioStatic
+    RADIO_TALK|RadioTalk
+    RADIO_ZAP|RadioZap
+    RAIL_SPIKED_SHORT_BAT_BREAK|RailSpikedShortBatBreak
+    RAIL_SPIKED_SHORT_BAT_DROP|RailSpikedShortBatDrop
+    RAIL_SPIKED_SHORT_BAT_EQUIP|RailSpikedShortBatEquip
+    RAIL_SPIKED_SHORT_BAT_HIT|RailSpikedShortBatHit
+    RAIL_SPIKED_SHORT_BAT_SWING|RailSpikedShortBatSwing
+    RAIL_SPIKED_SHORT_BAT_UNEQUIP|RailSpikedShortBatUnEquip
+    RAIL_SPIKE_BASEBALL_BAT_BREAK|RailSpikeBaseballBatBreak
+    RAIL_SPIKE_BASEBALL_BAT_DROP|RailSpikeBaseballBatDrop
+    RAIL_SPIKE_BASEBALL_BAT_EQUIP|RailSpikeBaseballBatEquip
+    RAIL_SPIKE_BASEBALL_BAT_HIT|RailSpikeBaseballBatHit
+    RAIL_SPIKE_BASEBALL_BAT_SWING|RailSpikeBaseballBatSwing
+    RAIL_SPIKE_BASEBALL_BAT_UNEQUIP|RailSpikeBaseballBatUnEquip
+    RAIL_SPIKE_CUDGEL_BREAK|RailSpikeCudgelBreak
+    RAIL_SPIKE_CUDGEL_DROP|RailSpikeCudgelDrop
+    RAIL_SPIKE_CUDGEL_EQUIP|RailSpikeCudgelEquip
+    RAIL_SPIKE_CUDGEL_HIT|RailSpikeCudgelHit
+    RAIL_SPIKE_CUDGEL_SWING|RailSpikeCudgelSwing
+    RAIL_SPIKE_CUDGEL_UNEQUIP|RailSpikeCudgelUnEquip
+    RAIL_SPIKE_LONG_HANDLE_BREAK|RailSpikeLongHandleBreak
+    RAIL_SPIKE_LONG_HANDLE_DROP|RailSpikeLongHandleDrop
+    RAIL_SPIKE_LONG_HANDLE_EQUIP|RailSpikeLongHandleEquip
+    RAIL_SPIKE_LONG_HANDLE_HIT|RailSpikeLongHandleHit
+    RAIL_SPIKE_LONG_HANDLE_SWING|RailSpikeLongHandleSwing
+    RAIL_SPIKE_LONG_HANDLE_UNEQUIP|RailSpikeLongHandleUnEquip
+    RAIL_SPIKE_METAL_PIPE_BREAK|RailSpikeMetalPipeBreak
+    RAIL_SPIKE_METAL_PIPE_DROP|RailSpikeMetalPipeDrop
+    RAIL_SPIKE_METAL_PIPE_EQUIP|RailSpikeMetalPipeEquip
+    RAIL_SPIKE_METAL_PIPE_HIT|RailSpikeMetalPipeHit
+    RAIL_SPIKE_METAL_PIPE_SWING|RailSpikeMetalPipeSwing
+    RAIL_SPIKE_METAL_PIPE_UNEQUIP|RailSpikeMetalPipeUnEquip
+    RAIL_SPIKE_TREE_BRANCH_BREAK|RailSpikeTreeBranchBreak
+    RAIL_SPIKE_TREE_BRANCH_DROP|RailSpikeTreeBranchDrop
+    RAIL_SPIKE_TREE_BRANCH_EQUIP|RailSpikeTreeBranchEquip
+    RAIL_SPIKE_TREE_BRANCH_HIT|RailSpikeTreeBranchHit
+    RAIL_SPIKE_TREE_BRANCH_SWING|RailSpikeTreeBranchSwing
+    RAIL_SPIKE_TREE_BRANCH_UNEQUIP|RailSpikeTreeBranchUnEquip
+    RAKE_BREAK|RakeBreak
+    RAKE_DROP|RakeDrop
+    RAKE_EQUIP|RakeEquip
+    RAKE_HEAD_BASEBALL_BAT_BREAK|RakeHeadBaseballBatBreak
+    RAKE_HEAD_BASEBALL_BAT_DROP|RakeHeadBaseballBatDrop
+    RAKE_HEAD_BASEBALL_BAT_EQUIP|RakeHeadBaseballBatEquip
+    RAKE_HEAD_BASEBALL_BAT_HIT|RakeHeadBaseballBatHit
+    RAKE_HEAD_BASEBALL_BAT_SWING|RakeHeadBaseballBatSwing
+    RAKE_HEAD_BASEBALL_BAT_UNEQUIP|RakeHeadBaseballBatUnEquip
+    RAKE_HEAD_LONG_HANDLE_BREAK|RakeHeadLongHandleBreak
+    RAKE_HEAD_LONG_HANDLE_DROP|RakeHeadLongHandleDrop
+    RAKE_HEAD_LONG_HANDLE_EQUIP|RakeHeadLongHandleEquip
+    RAKE_HEAD_LONG_HANDLE_HIT|RakeHeadLongHandleHit
+    RAKE_HEAD_LONG_HANDLE_SWING|RakeHeadLongHandleSwing
+    RAKE_HEAD_LONG_HANDLE_UNEQUIP|RakeHeadLongHandleUnEquip
+    RAKE_HEAD_SHORT_BAT_BREAK|RakeHeadShortBatBreak
+    RAKE_HEAD_SHORT_BAT_DROP|RakeHeadShortBatDrop
+    RAKE_HEAD_SHORT_BAT_EQUIP|RakeHeadShortBatEquip
+    RAKE_HEAD_SHORT_BAT_HIT|RakeHeadShortBatHit
+    RAKE_HEAD_SHORT_BAT_SWING|RakeHeadShortBatSwing
+    RAKE_HEAD_SHORT_BAT_UNEQUIP|RakeHeadShortBatUnEquip
+    RAKE_HIT|RakeHit
+    RAKE_SWING|RakeSwing
+    RAKE_UNEQUIP|RakeUnEquip
+    RATCHET_WRENCH_BREAK|RatchetWrenchBreak
+    RATCHET_WRENCH_DROP|RatchetWrenchDrop
+    RATCHET_WRENCH_EQUIP|RatchetWrenchEquip
+    RATCHET_WRENCH_HIT|RatchetWrenchHit
+    RATCHET_WRENCH_SWING|RatchetWrenchSwing
+    RATCHET_WRENCH_UNEQUIP|RatchetWrenchUnEquip
+    RAW_AXE_BREAK|RawAxeBreak
+    RAW_AXE_DROP|RawAxeDrop
+    RAW_AXE_EQUIP|RawAxeEquip
+    RAW_AXE_HIT|RawAxeHit
+    RAW_AXE_SWING|RawAxeSwing
+    RAW_AXE_UNEQUIP|RawAxeUnEquip
+    REEL_FISHING_LINE_FAST|ReelFishingLineFast
+    REEL_FISHING_LINE_MEDIUM|ReelFishingLineMedium
+    REEL_FISHING_LINE_SLOW|ReelFishingLineSlow
+    REMOVE_BAIT_FROM_FISHING_LINE|RemoveBaitFromFishingLine
+    REMOVE_BAIT_TO_FISHING_LINE|RemoveBaitToFishingLine
+    REMOVE_BARRICADE_METAL|RemoveBarricadeMetal
+    REMOVE_BARRICADE_PLANK|RemoveBarricadePlank
+    REMOVE_BROKEN_GLASS|RemoveBrokenGlass
+    REMOVE_FISHING_NET|RemoveFishingNet
+    REMOVE_PLANT|RemovePlant
+    REPAIR_WITH_WRENCH|RepairWithWrench
+    REVOLVER_CAP_GUN_AIM_RELEASE|CapGunRevolverAimRelease
+    REVOLVER_CAP_GUN_BREAK|CapGunRevolverBreak
+    REVOLVER_CAP_GUN_BRING_TO_BEAR|CapGunRevolverBringToBear
+    REVOLVER_CAP_GUN_CARTRIDGE_FALL|CapGunRevolverCartridgeFall
+    REVOLVER_CAP_GUN_DROP|CapGunRevolverDrop
+    REVOLVER_CAP_GUN_EJECT_AMMO|CapGunRevolverEjectAmmo
+    REVOLVER_CAP_GUN_EJECT_AMMO_START|CapGunRevolverEjectAmmoStart
+    REVOLVER_CAP_GUN_EJECT_AMMO_STOP|CapGunRevolverEjectAmmoStop
+    REVOLVER_CAP_GUN_EQUIP|CapGunRevolverEquip
+    REVOLVER_CAP_GUN_INSERT_AMMO|CapGunRevolverInsertAmmo
+    REVOLVER_CAP_GUN_INSERT_AMMO_START|CapGunRevolverInsertAmmoStart
+    REVOLVER_CAP_GUN_INSERT_AMMO_STOP|CapGunRevolverInsertAmmoStop
+    REVOLVER_CAP_GUN_JAM|CapGunRevolverJam
+    REVOLVER_CAP_GUN_RACK|CapGunRevolverRack
+    REVOLVER_CAP_GUN_SHOOT|CapGunRevolverShoot
+    REVOLVER_CAP_GUN_UNEQUIP|CapGunRevolverUnequip
+    RIFLE_CAP_GUN_AIM_RELEASE|CapGunRifleAimRelease
+    RIFLE_CAP_GUN_BREAK|CapGunRifleBreak
+    RIFLE_CAP_GUN_BRING_TO_BEAR|CapGunRifleBringToBear
+    RIFLE_CAP_GUN_CARTRIDGE_FALL|CapGunRifleCartridgeFall
+    RIFLE_CAP_GUN_DROP|CapGunRifleDrop
+    RIFLE_CAP_GUN_EJECT_AMMO|CapGunRifleEjectAmmo
+    RIFLE_CAP_GUN_EJECT_AMMO_START|CapGunRifleEjectAmmoStart
+    RIFLE_CAP_GUN_EJECT_AMMO_STOP|CapGunRifleEjectAmmoStop
+    RIFLE_CAP_GUN_EQUIP|CapGunRifleEquip
+    RIFLE_CAP_GUN_INSERT_AMMO|CapGunRifleInsertAmmo
+    RIFLE_CAP_GUN_INSERT_AMMO_START|CapGunRifleInsertAmmoStart
+    RIFLE_CAP_GUN_INSERT_AMMO_STOP|CapGunRifleInsertAmmoStop
+    RIFLE_CAP_GUN_JAM|CapGunRifleJam
+    RIFLE_CAP_GUN_RACK|CapGunRifleRack
+    RIFLE_CAP_GUN_SHOOT|CapGunRifleShoot
+    RIFLE_CAP_GUN_UNEQUIP|CapGunRifleUnequip
+    ROLLING_PIN_BREAK|RollingPinBreak
+    ROLLING_PIN_DROP|RollingPinDrop
+    ROLLING_PIN_EQUIP|RollingPinEquip
+    ROLLING_PIN_HIT|RollingPinHit
+    ROLLING_PIN_SWING|RollingPinSwing
+    ROLLING_PIN_UNEQUIP|RollingPinUnEquip
+    ROTATE_OBJECT|RotateObject
+    RUMBLE_THUNDER|RumbleThunder
+    RUMMAGE_IN_INVENTORY|RummageInInventory
+    SAPLING_BREAK|SaplingBreak
+    SAPLING_DROP|SaplingDrop
+    SAPLING_EQUIP|SaplingEquip
+    SAPLING_HIT|SaplingHit
+    SAPLING_SWING|SaplingSwing
+    SAPLING_UNEQUIP|SaplingUnEquip
+    SAUCEPAN_BREAK|SaucepanBreak
+    SAUCEPAN_DROP|SaucepanDrop
+    SAUCEPAN_EQUIP|SaucepanEquip
+    SAUCEPAN_HIT|SaucepanHit
+    SAUCEPAN_SWING|SaucepanSwing
+    SAUCEPAN_UNEQUIP|SaucepanUnEquip
+    SAWING|Sawing
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_AIM_RELEASE|SawnOffDoubleBarrelShotgunAimRelease
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_BREAK|SawnOffDoubleBarrelShotgunBreak
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_BRING_TO_BEAR|SawnOffDoubleBarrelShotgunBringToBear
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_CARTRIDGE_FALL|SawnOffDoubleBarrelShotgunCartridgeFall
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_DROP|SawnOffDoubleBarrelShotgunDrop
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_EJECT_AMMO|SawnOffDoubleBarrelShotgunEjectAmmo
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_EJECT_AMMO_START|SawnOffDoubleBarrelShotgunEjectAmmoStart
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_EJECT_AMMO_STOP|SawnOffDoubleBarrelShotgunEjectAmmoStop
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_EQUIP|SawnOffDoubleBarrelShotgunEquip
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_INSERT_AMMO|SawnOffDoubleBarrelShotgunInsertAmmo
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_INSERT_AMMO_START|SawnOffDoubleBarrelShotgunInsertAmmoStart
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_INSERT_AMMO_STOP|SawnOffDoubleBarrelShotgunInsertAmmoStop
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_JAM|SawnOffDoubleBarrelShotgunJam
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_SHOOT|SawnOffDoubleBarrelShotgunShoot
+    SAWN_OFF_DOUBLE_BARREL_SHOTGUN_UN_EQUIP|SawnOffDoubleBarrelShotgunUnEquip
+    SAWN_OFF_JS2000SHOTGUN_AIM_RELEASE|SawnOffJS2000ShotgunAimRelease
+    SAWN_OFF_JS2000SHOTGUN_BREAK|SawnOffJS2000ShotgunBreak
+    SAWN_OFF_JS2000SHOTGUN_BRING_TO_BEAR|SawnOffJS2000ShotgunBringToBear
+    SAWN_OFF_JS2000SHOTGUN_CARTRIDGE_FALL|SawnOffJS2000ShotgunCartridgeFall
+    SAWN_OFF_JS2000SHOTGUN_DROP|SawnOffJS2000ShotgunDrop
+    SAWN_OFF_JS2000SHOTGUN_EJECT_AMMO_START|SawnOffJS2000ShotgunEjectAmmoStart
+    SAWN_OFF_JS2000SHOTGUN_EJECT_AMMO_STOP|SawnOffJS2000ShotgunEjectAmmoStop
+    SAWN_OFF_JS2000SHOTGUN_EQUIP|SawnOffJS2000ShotgunEquip
+    SAWN_OFF_JS2000SHOTGUN_INSERT_AMMO|SawnOffJS2000ShotgunInsertAmmo
+    SAWN_OFF_JS2000SHOTGUN_INSERT_AMMO_START|SawnOffJS2000ShotgunInsertAmmoStart
+    SAWN_OFF_JS2000SHOTGUN_INSERT_AMMO_STOP|SawnOffJS2000ShotgunInsertAmmoStop
+    SAWN_OFF_JS2000SHOTGUN_JAM|SawnOffJS2000ShotgunJam
+    SAWN_OFF_JS2000SHOTGUN_RACK|SawnOffJS2000ShotgunRack
+    SAWN_OFF_JS2000SHOTGUN_SHOOT|SawnOffJS2000ShotgunShoot
+    SAWN_OFF_JS2000SHOTGUN_UN_EQUIP|SawnOffJS2000ShotgunUnEquip
+    SAW_BLADE_BASEBALL_BAT_BREAK|SawBladeBaseballBatBreak
+    SAW_BLADE_BASEBALL_BAT_DROP|SawBladeBaseballBatDrop
+    SAW_BLADE_BASEBALL_BAT_EQUIP|SawBladeBaseballBatEquip
+    SAW_BLADE_BASEBALL_BAT_HIT|SawBladeBaseballBatHit
+    SAW_BLADE_BASEBALL_BAT_SWING|SawBladeBaseballBatSwing
+    SAW_BLADE_BASEBALL_BAT_UNEQUIP|SawBladeBaseballBatUnEquip
+    SAW_BLADE_CUDGEL_BREAK|SawBladeCudgelBreak
+    SAW_BLADE_CUDGEL_DROP|SawBladeCudgelDrop
+    SAW_BLADE_CUDGEL_EQUIP|SawBladeCudgelEquip
+    SAW_BLADE_CUDGEL_HIT|SawBladeCudgelHit
+    SAW_BLADE_CUDGEL_SWING|SawBladeCudgelSwing
+    SAW_BLADE_CUDGEL_UNEQUIP|SawBladeCudgelUnEquip
+    SAW_BLADE_FIELD_HOCKEY_STICK_BREAK|SawBladeFieldHockeyStickBreak
+    SAW_BLADE_FIELD_HOCKEY_STICK_DROP|SawBladeFieldHockeyStickDrop
+    SAW_BLADE_FIELD_HOCKEY_STICK_EQUIP|SawBladeFieldHockeyStickEquip
+    SAW_BLADE_FIELD_HOCKEY_STICK_HIT|SawBladeFieldHockeyStickHit
+    SAW_BLADE_FIELD_HOCKEY_STICK_SWING|SawBladeFieldHockeyStickSwing
+    SAW_BLADE_FIELD_HOCKEY_STICK_UNEQUIP|SawBladeFieldHockeyStickUnEquip
+    SAW_BLADE_HATCHET_BREAK|SawBladeHatchetBreak
+    SAW_BLADE_HATCHET_DROP|SawBladeHatchetDrop
+    SAW_BLADE_HATCHET_EQUIP|SawBladeHatchetEquip
+    SAW_BLADE_HATCHET_HIT|SawBladeHatchetHit
+    SAW_BLADE_HATCHET_SWING|SawBladeHatchetSwing
+    SAW_BLADE_HATCHET_UNEQUIP|SawBladeHatchetUnEquip
+    SAW_BLADE_LONG_HANDLE_BREAK|SawBladeLongHandleBreak
+    SAW_BLADE_LONG_HANDLE_DROP|SawBladeLongHandleDrop
+    SAW_BLADE_LONG_HANDLE_EQUIP|SawBladeLongHandleEquip
+    SAW_BLADE_LONG_HANDLE_HIT|SawBladeLongHandleHit
+    SAW_BLADE_LONG_HANDLE_SWING|SawBladeLongHandleSwing
+    SAW_BLADE_LONG_HANDLE_UNEQUIP|SawBladeLongHandleUnEquip
+    SAW_BLADE_SHORT_BAT_BREAK|SawBladeShortBatBreak
+    SAW_BLADE_SHORT_BAT_DROP|SawBladeShortBatDrop
+    SAW_BLADE_SHORT_BAT_EQUIP|SawBladeShortBatEquip
+    SAW_BLADE_SHORT_BAT_HIT|SawBladeShortBatHit
+    SAW_BLADE_SHORT_BAT_SWING|SawBladeShortBatSwing
+    SAW_BLADE_SHORT_BAT_UNEQUIP|SawBladeShortBatUnEquip
+    SAXOPHONE_BREAK|SaxophoneBreak
+    SAXOPHONE_DROP|SaxophoneDrop
+    SAXOPHONE_EQUIP|SaxophoneEquip
+    SAXOPHONE_HIT|SaxophoneHit
+    SAXOPHONE_SWING|SaxophoneSwing
+    SAXOPHONE_UNEQUIP|SaxophoneUnEquip
+    SCALPEL_BREAK|ScalpelBreak
+    SCALPEL_DROP|ScalpelDrop
+    SCALPEL_EQUIP|ScalpelEquip
+    SCALPEL_HIT|ScalpelHit
+    SCALPEL_SWING|ScalpelSwing
+    SCALPEL_UNEQUIP|ScalpelUnEquip
+    SCISSORS_BREAK|ScissorsBreak
+    SCISSORS_DROP|ScissorsDrop
+    SCISSORS_EQUIP|ScissorsEquip
+    SCISSORS_HIT|ScissorsHit
+    SCISSORS_SWING|ScissorsSwing
+    SCISSORS_UNEQUIP|ScissorsUnEquip
+    SCRAPE_CANNED_FOOD|ScrapeCannedFood
+    SCRAP_LARGE_KNIFE_BREAK|ScrapLargeKnifeBreak
+    SCRAP_LARGE_KNIFE_DROP|ScrapLargeKnifeDrop
+    SCRAP_LARGE_KNIFE_EQUIP|ScrapLargeKnifeEquip
+    SCRAP_LARGE_KNIFE_HIT|ScrapLargeKnifeHit
+    SCRAP_LARGE_KNIFE_SWING|ScrapLargeKnifeSwing
+    SCRAP_LARGE_KNIFE_UNEQUIP|ScrapLargeKnifeUnEquip
+    SCRAP_MAUL_BREAK|ScrapMaulBreak
+    SCRAP_MAUL_DROP|ScrapMaulDrop
+    SCRAP_MAUL_EQUIP|ScrapMaulEquip
+    SCRAP_MAUL_HIT|ScrapMaulHit
+    SCRAP_MAUL_SWING|ScrapMaulSwing
+    SCRAP_MAUL_UNEQUIP|ScrapMaulUnEquip
+    SCRAP_MEAT_CLEAVER_BREAK|ScrapMeatCleaverBreak
+    SCRAP_MEAT_CLEAVER_DROP|ScrapMeatCleaverDrop
+    SCRAP_MEAT_CLEAVER_EQUIP|ScrapMeatCleaverEquip
+    SCRAP_MEAT_CLEAVER_HIT|ScrapMeatCleaverHit
+    SCRAP_MEAT_CLEAVER_SWING|ScrapMeatCleaverSwing
+    SCRAP_MEAT_CLEAVER_UNEQUIP|ScrapMeatCleaverUnEquip
+    SCRAP_MORNINGSTAR_BREAK|ScrapMorningstarBreak
+    SCRAP_MORNINGSTAR_DROP|ScrapMorningstarDrop
+    SCRAP_MORNINGSTAR_EQUIP|ScrapMorningstarEquip
+    SCRAP_MORNINGSTAR_HIT|ScrapMorningstarHit
+    SCRAP_MORNINGSTAR_SHORT_BREAK|ScrapMorningstarShortBreak
+    SCRAP_MORNINGSTAR_SHORT_DROP|ScrapMorningstarShortDrop
+    SCRAP_MORNINGSTAR_SHORT_EQUIP|ScrapMorningstarShortEquip
+    SCRAP_MORNINGSTAR_SHORT_HIT|ScrapMorningstarShortHit
+    SCRAP_MORNINGSTAR_SHORT_SWING|ScrapMorningstarShortSwing
+    SCRAP_MORNINGSTAR_SHORT_UNEQUIP|ScrapMorningstarShortUnEquip
+    SCRAP_MORNINGSTAR_SWING|ScrapMorningstarSwing
+    SCRAP_MORNINGSTAR_UNEQUIP|ScrapMorningstarUnEquip
+    SCRAP_SHORT_SWORD_BREAK|ScrapShortSwordBreak
+    SCRAP_SHORT_SWORD_DROP|ScrapShortSwordDrop
+    SCRAP_SHORT_SWORD_EQUIP|ScrapShortSwordEquip
+    SCRAP_SHORT_SWORD_HIT|ScrapShortSwordHit
+    SCRAP_SHORT_SWORD_STAB|ScrapShortSwordStab
+    SCRAP_SHORT_SWORD_SWING|ScrapShortSwordSwing
+    SCRAP_SHORT_SWORD_UNEQUIP|ScrapShortSwordUnEquip
+    SCRAP_SWORD_BREAK|ScrapSwordBreak
+    SCRAP_SWORD_DROP|ScrapSwordDrop
+    SCRAP_SWORD_EQUIP|ScrapSwordEquip
+    SCRAP_SWORD_HIT|ScrapSwordHit
+    SCRAP_SWORD_SWING|ScrapSwordSwing
+    SCRAP_SWORD_UNEQUIP|ScrapSwordUnEquip
+    SCRAP_WEAPON_BRAKE_DISC_BREAK|ScrapWeaponBrakeDiscBreak
+    SCRAP_WEAPON_BRAKE_DISC_DROP|ScrapWeaponBrakeDiscDrop
+    SCRAP_WEAPON_BRAKE_DISC_EQUIP|ScrapWeaponBrakeDiscEquip
+    SCRAP_WEAPON_BRAKE_DISC_HIT|ScrapWeaponBrakeDiscHit
+    SCRAP_WEAPON_BRAKE_DISC_SWING|ScrapWeaponBrakeDiscSwing
+    SCRAP_WEAPON_BRAKE_DISC_UNEQUIP|ScrapWeaponBrakeDiscUnEquip
+    SCRAP_WEAPON_GARDEN_FORK_BREAK|ScrapWeaponGardenForkBreak
+    SCRAP_WEAPON_GARDEN_FORK_DROP|ScrapWeaponGardenForkDrop
+    SCRAP_WEAPON_GARDEN_FORK_EQUIP|ScrapWeaponGardenForkEquip
+    SCRAP_WEAPON_GARDEN_FORK_HIT|ScrapWeaponGardenForkHit
+    SCRAP_WEAPON_GARDEN_FORK_SWING|ScrapWeaponGardenForkSwing
+    SCRAP_WEAPON_GARDEN_FORK_UNEQUIP|ScrapWeaponGardenForkUnEquip
+    SCRAP_WEAPON_RAKE_HEAD_BREAK|ScrapWeaponRakeHeadBreak
+    SCRAP_WEAPON_RAKE_HEAD_DROP|ScrapWeaponRakeHeadDrop
+    SCRAP_WEAPON_RAKE_HEAD_EQUIP|ScrapWeaponRakeHeadEquip
+    SCRAP_WEAPON_RAKE_HEAD_HIT|ScrapWeaponRakeHeadHit
+    SCRAP_WEAPON_RAKE_HEAD_SWING|ScrapWeaponRakeHeadSwing
+    SCRAP_WEAPON_RAKE_HEAD_UNEQUIP|ScrapWeaponRakeHeadUnEquip
+    SCRAP_WEAPON_SPADE_BREAK|ScrapWeaponSpadeBreak
+    SCRAP_WEAPON_SPADE_DROP|ScrapWeaponSpadeDrop
+    SCRAP_WEAPON_SPADE_EQUIP|ScrapWeaponSpadeEquip
+    SCRAP_WEAPON_SPADE_HIT|ScrapWeaponSpadeHit
+    SCRAP_WEAPON_SPADE_SWING|ScrapWeaponSpadeSwing
+    SCRAP_WEAPON_SPADE_UNEQUIP|ScrapWeaponSpadeUnEquip
+    SCREWDRIVER|Screwdriver
+    SCREWDRIVER_BREAK|ScrewdriverBreak
+    SCREWDRIVER_DROP|ScrewdriverDrop
+    SCREWDRIVER_EQUIP|ScrewdriverEquip
+    SCREWDRIVER_HIT|ScrewdriverHit
+    SCREWDRIVER_SWING|ScrewdriverSwing
+    SCREWDRIVER_UNEQUIP|ScrewdriverUnEquip
+    SCYTHE_GRASS|ScytheGrass
+    SEWING|Sewing
+    SHARPEN_BLADE_GRINDSTONE|SharpenBladeGrindstone
+    SHARPEN_BLADE_WHETSTONE|SharpenBladeWhetstone
+    SHARP_BONE_LONG_BREAK|SharpBoneLongBreak
+    SHARP_BONE_LONG_DROP|SharpBoneLongDrop
+    SHARP_BONE_LONG_EQUIP|SharpBoneLongEquip
+    SHARP_BONE_LONG_HIT|SharpBoneLongHit
+    SHARP_BONE_LONG_STAB|SharpBoneLongStab
+    SHARP_BONE_LONG_SWING|SharpBoneLongSwing
+    SHARP_BONE_LONG_UNEQUIP|SharpBoneLongUnEquip
+    SHAVE_RAZOR|ShaveRazor
+    SHEET_METAL_SNIPS_BREAK|SheetMetalSnipsBreak
+    SHEET_METAL_SNIPS_DROP|SheetMetalSnipsDrop
+    SHEET_METAL_SNIPS_EQUIP|SheetMetalSnipsEquip
+    SHEET_METAL_SNIPS_HIT|SheetMetalSnipsHit
+    SHEET_METAL_SNIPS_STAB|SheetMetalSnipsStab
+    SHEET_METAL_SNIPS_SWING|SheetMetalSnipsSwing
+    SHEET_METAL_SNIPS_UNEQUIP|SheetMetalSnipsUnEquip
+    SHELF_GENERIC_TRANSFER_ITEM|ShelfGenericTransferItem
+    SHELF_METAL_TRANSFER_ITEM|ShelfMetalTransferItem
+    SHELF_WOOD_TRANSFER_ITEM|ShelfWoodTransferItem
+    SHIV_BREAK|ShivBreak
+    SHIV_DROP|ShivDrop
+    SHIV_EQUIP|ShivEquip
+    SHIV_HIT|ShivHit
+    SHIV_SWING|ShivSwing
+    SHIV_UNEQUIP|ShivUnEquip
+    SHORT_BAT_BREAK|ShortBatBreak
+    SHORT_BAT_DROP|ShortBatDrop
+    SHORT_BAT_EQUIP|ShortBatEquip
+    SHORT_BAT_HIT|ShortBatHit
+    SHORT_BAT_SWING|ShortBatSwing
+    SHORT_BAT_UNEQUIP|ShortBatUnEquip
+    SHORT_SPEAR_BREAK|ShortSpearBreak
+    SHORT_SPEAR_DROP|ShortSpearDrop
+    SHORT_SPEAR_EQUIP|ShortSpearEquip
+    SHORT_SPEAR_HIT|ShortSpearHit
+    SHORT_SPEAR_STAB|ShortSpearStab
+    SHORT_SPEAR_SWING|ShortSpearSwing
+    SHORT_SPEAR_UNEQUIP|ShortSpearUnEquip
+    SHORT_SWORD_BREAK|ShortSwordBreak
+    SHORT_SWORD_DROP|ShortSwordDrop
+    SHORT_SWORD_EQUIP|ShortSwordEquip
+    SHORT_SWORD_HIT|ShortSwordHit
+    SHORT_SWORD_SWING|ShortSwordSwing
+    SHORT_SWORD_UNEQUIP|ShortSwordUnEquip
+    SHOVELING|Shoveling
+    SHOVEL_BREAK|ShovelBreak
+    SHOVEL_DROP|ShovelDrop
+    SHOVEL_EQUIP|ShovelEquip
+    SHOVEL_HIT|ShovelHit
+    SHOVEL_SWING|ShovelSwing
+    SHOVEL_UNEQUIP|ShovelUnEquip
+    SIT_DOWN_CASTOR_CHAIR|SitDownCastorChair
+    SIT_DOWN_FABRIC|SitDownFabric
+    SIT_DOWN_LEATHER|SitDownLeather
+    SIT_DOWN_METAL|SitDownMetal
+    SIT_DOWN_PLASTIC|SitDownPlastic
+    SIT_DOWN_WOODEN|SitDownWooden
+    SLEDGEHAMMER_BREAK|SledgehammerBreak
+    SLEDGEHAMMER_DROP|SledgehammerDrop
+    SLEDGEHAMMER_HIT|SledgehammerHit
+    SLEDGEHAMMER_EQUIP|SledgehammerEquip
+    SLEDGEHAMMER_SWING|SledgehammerSwing
+    SLEDGEHAMMER_UNEQUIP|SledgehammerUnEquip
+    SLICE_BREAD|SliceBread
+    SLICE_FOOD|SliceFood
+    SLICE_MEAT|SliceMeat
+    SLIDING_GLASS_DOOR_BLOCKED|SlidingGlassDoorBlocked
+    SLIDING_GLASS_DOOR_BREAK|SlidingGlassDoorBreak
+    SLIDING_GLASS_DOOR_CLOSE|SlidingGlassDoorClose
+    SLIDING_GLASS_DOOR_LOCK|SlidingGlassDoorLock
+    SLIDING_GLASS_DOOR_LOCKED|SlidingGlassDoorLocked
+    SLIDING_GLASS_DOOR_OPEN|SlidingGlassDoorOpen
+    SLIDING_GLASS_DOOR_UNLOCK|SlidingGlassDoorUnlock
+    SMALL_KNIFE_BREAK|SmallKnifeBreak
+    SMALL_KNIFE_DROP|SmallKnifeDrop
+    SMALL_KNIFE_EQUIP|SmallKnifeEquip
+    SMALL_KNIFE_HIT|SmallKnifeHit
+    SMALL_KNIFE_SWING|SmallKnifeSwing
+    SMALL_KNIFE_UNEQUIP|SmallKnifeUnEquip
+    SMASHED_BOTTLE_BREAK|SmashedBottleBreak
+    SMASHED_BOTTLE_DROP|SmashedBottleDrop
+    SMASHED_BOTTLE_EQUIP|SmashedBottleEquip
+    SMASHED_BOTTLE_HIT|SmashedBottleHit
+    SMASHED_BOTTLE_SWING|SmashedBottleSwing
+    SMASHED_BOTTLE_UNEQUIP|SmashedBottleUnEquip
+    SMASH_BONE_FINISH|SmashBoneFinish
+    SMASH_BONE_HIT|SmashBoneHit
+    SMASH_METAL_FINISH|SmashMetalFinish
+    SMASH_METAL_HIT|SmashMetalHit
+    SMASH_STONE_FINISH|SmashStoneFinish
+    SMASH_STONE_HIT|SmashStoneHit
+    SMASH_WATERMELON_FINISH|SmashWatermelonFinish
+    SMASH_WATERMELON_HIT|SmashWatermelonHit
+    SMASH_WINDOW|SmashWindow
+    SMITHING_HAMMER_BREAK|SmithingHammerBreak
+    SMITHING_HAMMER_DROP|SmithingHammerDrop
+    SMITHING_HAMMER_EQUIP|SmithingHammerEquip
+    SMITHING_HAMMER_HIT|SmithingHammerHit
+    SMITHING_HAMMER_SWING|SmithingHammerSwing
+    SMITHING_HAMMER_UNEQUIP|SmithingHammerUnEquip
+    SMOKE|Smoke
+    SMOKE_BOMB_EQUIP|SmokeBombEquip
+    SMOKE_BOMB_EXPLODE|SmokeBombExplode
+    SMOKE_BOMB_LOOP|SmokeBombLoop
+    SMOKE_BOMB_THROW|SmokeBombThrow
+    SMOKE_BOMB_UNEQUIP|SmokeBombUnEquip
+    SNIPER_RIFLE_AIM_RELEASE|SniperRifleAimRelease
+    SNIPER_RIFLE_BREAK|SniperRifleBreak
+    SNIPER_RIFLE_BRING_TO_BEAR|SniperRifleBringToBear
+    SNIPER_RIFLE_CARTRIDGE_FALL|SniperRifleCartridgeFall
+    SNIPER_RIFLE_DROP|SniperRifleDrop
+    SNIPER_RIFLE_EQUIP|SniperRifleEquip
+    SNIPER_RIFLE_JAM|SniperRifleJam
+    SNIPER_RIFLE_RACK|SniperRifleRack
+    SNIPER_RIFLE_SHOOT|SniperRifleShoot
+    SNIPER_RIFLE_UN_EQUIP|SniperRifleUnEquip
+    SNOW_SHOVEL_BREAK|SnowShovelBreak
+    SNOW_SHOVEL_DROP|SnowShovelDrop
+    SNOW_SHOVEL_EQUIP|SnowShovelEquip
+    SNOW_SHOVEL_HIT|SnowShovelHit
+    SNOW_SHOVEL_SWING|SnowShovelSwing
+    SNOW_SHOVEL_UNEQUIP|SnowShovelUnEquip
+    SOW_SEEDS|SowSeeds
+    SPADE_CUDGEL_BREAK|SpadeCudgelBreak
+    SPADE_CUDGEL_DROP|SpadeCudgelDrop
+    SPADE_CUDGEL_EQUIP|SpadeCudgelEquip
+    SPADE_CUDGEL_HIT|SpadeCudgelHit
+    SPADE_CUDGEL_SWING|SpadeCudgelSwing
+    SPADE_CUDGEL_UNEQUIP|SpadeCudgelUnEquip
+    SPEAR_BONE_BREAK|SpearBoneBreak
+    SPEAR_BONE_DROP|SpearBoneDrop
+    SPEAR_BONE_EQUIP|SpearBoneEquip
+    SPEAR_BONE_HIT|SpearBoneHit
+    SPEAR_BONE_STAB|SpearBoneStab
+    SPEAR_BONE_SWING|SpearBoneSwing
+    SPEAR_BONE_UNEQUIP|SpearBoneUnEquip
+    SPEAR_BREAD_KNIFE_BREAK|SpearBreadKnifeBreak
+    SPEAR_BREAD_KNIFE_EQUIP|SpearBreadKnifeEquip
+    SPEAR_BREAD_KNIFE_HIT|SpearBreadKnifeHit
+    SPEAR_BREAD_KNIFE_STAB|SpearBreadKnifeStab
+    SPEAR_BREAD_KNIFE_SWING|SpearBreadKnifeSwing
+    SPEAR_BREAD_KNIFE_UNEQUIP|SpearBreadKnifeUnEquip
+    SPEAR_BUTTER_KNIFE_BREAK|SpearButterKnifeBreak
+    SPEAR_BUTTER_KNIFE_EQUIP|SpearButterKnifeEquip
+    SPEAR_BUTTER_KNIFE_HIT|SpearButterKnifeHit
+    SPEAR_BUTTER_KNIFE_STAB|SpearButterKnifeStab
+    SPEAR_BUTTER_KNIFE_SWING|SpearButterKnifeSwing
+    SPEAR_BUTTER_KNIFE_UNEQUIP|SpearButterKnifeUnEquip
+    SPEAR_CARVING_FORK_BREAK|SpearCarvingForkBreak
+    SPEAR_CARVING_FORK_EQUIP|SpearCarvingForkEquip
+    SPEAR_CARVING_FORK_HIT|SpearCarvingForkHit
+    SPEAR_CARVING_FORK_STAB|SpearCarvingForkStab
+    SPEAR_CARVING_FORK_SWING|SpearCarvingForkSwing
+    SPEAR_CARVING_FORK_UNEQUIP|SpearCarvingForkUnEquip
+    SPEAR_CRAFTED_BREAK|SpearCraftedBreak
+    SPEAR_CRAFTED_DROP|SpearCraftedDrop
+    SPEAR_CRAFTED_EQUIP|SpearCraftedEquip
+    SPEAR_CRAFTED_HIT|SpearCraftedHit
+    SPEAR_CRAFTED_STAB|SpearCraftedStab
+    SPEAR_CRAFTED_SWING|SpearCraftedSwing
+    SPEAR_CRAFTED_UNEQUIP|SpearCraftedUnEquip
+    SPEAR_FORK_BREAK|SpearForkBreak
+    SPEAR_FORK_EQUIP|SpearForkEquip
+    SPEAR_FORK_HIT|SpearForkHit
+    SPEAR_FORK_STAB|SpearForkStab
+    SPEAR_FORK_SWING|SpearForkSwing
+    SPEAR_FORK_UNEQUIP|SpearForkUnEquip
+    SPEAR_GARDEN_FORK_BREAK|SpearGardenForkBreak
+    SPEAR_GARDEN_FORK_EQUIP|SpearGardenForkEquip
+    SPEAR_GARDEN_FORK_HIT|SpearGardenForkHit
+    SPEAR_GARDEN_FORK_STAB|SpearGardenForkStab
+    SPEAR_GARDEN_FORK_SWING|SpearGardenForkSwing
+    SPEAR_GARDEN_FORK_UNEQUIP|SpearGardenForkUnEquip
+    SPEAR_GLASS_BREAK|SpearGlassBreak
+    SPEAR_GLASS_DROP|SpearGlassDrop
+    SPEAR_GLASS_EQUIP|SpearGlassEquip
+    SPEAR_GLASS_HIT|SpearGlassHit
+    SPEAR_GLASS_STAB|SpearGlassStab
+    SPEAR_GLASS_SWING|SpearGlassSwing
+    SPEAR_GLASS_UNEQUIP|SpearGlassUnEquip
+    SPEAR_HAND_FORK_BREAK|SpearHandForkBreak
+    SPEAR_HAND_FORK_EQUIP|SpearHandForkEquip
+    SPEAR_HAND_FORK_HIT|SpearHandForkHit
+    SPEAR_HAND_FORK_STAB|SpearHandForkStab
+    SPEAR_HAND_FORK_SWING|SpearHandForkSwing
+    SPEAR_HAND_FORK_UNEQUIP|SpearHandForkUnEquip
+    SPEAR_HEAD_BREAK|SpearHeadBreak
+    SPEAR_HEAD_DROP|SpearHeadDrop
+    SPEAR_HEAD_EQUIP|SpearHeadEquip
+    SPEAR_HEAD_HIT|SpearHeadHit
+    SPEAR_HEAD_UNEQUIP|SpearHeadUnEquip
+    SPEAR_HEAD_LONG_BREAK|SpearHeadLongBreak
+    SPEAR_HEAD_LONG_DROP|SpearHeadLongDrop
+    SPEAR_HEAD_LONG_EQUIP|SpearHeadLongEquip
+    SPEAR_HEAD_LONG_HIT|SpearHeadLongHit
+    SPEAR_HEAD_LONG_STAB|SpearHeadLongStab
+    SPEAR_HEAD_LONG_SWING|SpearHeadLongSwing
+    SPEAR_HEAD_LONG_UNEQUIP|SpearHeadLongUnEquip
+    SPEAR_HEAD_STAB|SpearHeadStab
+    SPEAR_HEAD_SWING|SpearHeadSwing
+    SPEAR_HUNTING_KNIFE_BREAK|SpearHuntingKnifeBreak
+    SPEAR_HUNTING_KNIFE_EQUIP|SpearHuntingKnifeEquip
+    SPEAR_HUNTING_KNIFE_HIT|SpearHuntingKnifeHit
+    SPEAR_HUNTING_KNIFE_STAB|SpearHuntingKnifeStab
+    SPEAR_HUNTING_KNIFE_SWING|SpearHuntingKnifeSwing
+    SPEAR_HUNTING_KNIFE_UNEQUIP|SpearHuntingKnifeUnEquip
+    SPEAR_ICE_PICK_BREAK|SpearIcePickBreak
+    SPEAR_ICE_PICK_EQUIP|SpearIcePickEquip
+    SPEAR_ICE_PICK_HIT|SpearIcePickHit
+    SPEAR_ICE_PICK_STAB|SpearIcePickStab
+    SPEAR_ICE_PICK_SWING|SpearIcePickSwing
+    SPEAR_ICE_PICK_UNEQUIP|SpearIcePickUnEquip
+    SPEAR_KNIFE_BREAK|SpearKnifeBreak
+    SPEAR_KNIFE_EQUIP|SpearKnifeEquip
+    SPEAR_KNIFE_HIT|SpearKnifeHit
+    SPEAR_KNIFE_STAB|SpearKnifeStab
+    SPEAR_KNIFE_SWING|SpearKnifeSwing
+    SPEAR_KNIFE_UNEQUIP|SpearKnifeUnEquip
+    SPEAR_LETTER_OPENER_BREAK|SpearLetterOpenerBreak
+    SPEAR_LETTER_OPENER_EQUIP|SpearLetterOpenerEquip
+    SPEAR_LETTER_OPENER_HIT|SpearLetterOpenerHit
+    SPEAR_LETTER_OPENER_STAB|SpearLetterOpenerStab
+    SPEAR_LETTER_OPENER_SWING|SpearLetterOpenerSwing
+    SPEAR_LETTER_OPENER_UNEQUIP|SpearLetterOpenerUnEquip
+    SPEAR_MACHETE_BREAK|SpearMacheteBreak
+    SPEAR_MACHETE_EQUIP|SpearMacheteEquip
+    SPEAR_MACHETE_HIT|SpearMacheteHit
+    SPEAR_MACHETE_STAB|SpearMacheteStab
+    SPEAR_MACHETE_SWING|SpearMacheteSwing
+    SPEAR_MACHETE_UNEQUIP|SpearMacheteUnEquip
+    SPEAR_SCALPEL_BREAK|SpearScalpelBreak
+    SPEAR_SCALPEL_EQUIP|SpearScalpelEquip
+    SPEAR_SCALPEL_HIT|SpearScalpelHit
+    SPEAR_SCALPEL_STAB|SpearScalpelStab
+    SPEAR_SCALPEL_SWING|SpearScalpelSwing
+    SPEAR_SCALPEL_UNEQUIP|SpearScalpelUnEquip
+    SPEAR_SCISSORS_BREAK|SpearScissorsBreak
+    SPEAR_SCISSORS_EQUIP|SpearScissorsEquip
+    SPEAR_SCISSORS_HIT|SpearScissorsHit
+    SPEAR_SCISSORS_STAB|SpearScissorsStab
+    SPEAR_SCISSORS_SWING|SpearScissorsSwing
+    SPEAR_SCISSORS_UNEQUIP|SpearScissorsUnEquip
+    SPEAR_SCREWDRIVER_BREAK|SpearScrewdriverBreak
+    SPEAR_SCREWDRIVER_EQUIP|SpearScrewdriverEquip
+    SPEAR_SCREWDRIVER_HIT|SpearScrewdriverHit
+    SPEAR_SCREWDRIVER_STAB|SpearScrewdriverStab
+    SPEAR_SCREWDRIVER_SWING|SpearScrewdriverSwing
+    SPEAR_SCREWDRIVER_UNEQUIP|SpearScrewdriverUnEquip
+    SPEAR_SPOON_BREAK|SpearSpoonBreak
+    SPEAR_SPOON_HIT|SpearSpoonHit
+    SPEAR_SPOON_EQUIP|SpearSpoonEquip
+    SPEAR_SPOON_STAB|SpearSpoonStab
+    SPEAR_SPOON_SWING|SpearSpoonSwing
+    SPEAR_SPOON_UNEQUIP|SpearSpoonUnEquip
+    SPIKED_BASEBALL_BAT_BREAK|SpikedBaseballBatBreak
+    SPIKED_BASEBALL_BAT_DROP|SpikedBaseballBatDrop
+    SPIKED_BASEBALL_BAT_EQUIP|SpikedBaseballBatEquip
+    SPIKED_BASEBALL_BAT_HIT|SpikedBaseballBatHit
+    SPIKED_BASEBALL_BAT_SWING|SpikedBaseballBatSwing
+    SPIKED_BASEBALL_BAT_UNEQUIP|SpikedBaseballBatUnEquip
+    SPIKED_PICK_AXE_HANDLE_BREAK|SpikedPickAxeHandleBreak
+    SPIKED_PICK_AXE_HANDLE_DROP|SpikedPickAxeHandleDrop
+    SPIKED_PICK_AXE_HANDLE_EQUIP|SpikedPickAxeHandleEquip
+    SPIKED_PICK_AXE_HANDLE_HIT|SpikedPickAxeHandleHit
+    SPIKED_PICK_AXE_HANDLE_SWING|SpikedPickAxeHandleSwing
+    SPIKED_PICK_AXE_HANDLE_UNEQUIP|SpikedPickAxeHandleUnEquip
+    SPIKED_PLANK_BREAK|SpikedPlankBreak
+    SPIKED_PLANK_DROP|SpikedPlankDrop
+    SPIKED_PLANK_EQUIP|SpikedPlankEquip
+    SPIKED_PLANK_HIT|SpikedPlankHit
+    SPIKED_PLANK_SWING|SpikedPlankSwing
+    SPIKED_PLANK_UNEQUIP|SpikedPlankUnEquip
+    SPIKED_SHORT_BAT_BREAK|SpikedShortBatBreak
+    SPIKED_SHORT_BAT_DROP|SpikedShortBatDrop
+    SPIKED_SHORT_BAT_EQUIP|SpikedShortBatEquip
+    SPIKED_SHORT_BAT_HIT|SpikedShortBatHit
+    SPIKED_SHORT_BAT_SWING|SpikedShortBatSwing
+    SPIKED_SHORT_BAT_UNEQUIP|SpikedShortBatUnEquip
+    SPIKE_CUDGEL_BREAK|SpikeCudgelBreak
+    SPIKE_CUDGEL_DROP|SpikeCudgelDrop
+    SPIKE_CUDGEL_EQUIP|SpikeCudgelEquip
+    SPIKE_CUDGEL_HIT|SpikeCudgelHit
+    SPIKE_CUDGEL_SWING|SpikeCudgelSwing
+    SPIKE_CUDGEL_UNEQUIP|SpikeCudgelUnEquip
+    SPOON_BREAK|SpoonBreak
+    SPOON_DROP|SpoonDrop
+    SPOON_HIT|SpoonHit
+    SPOON_EQUIP|SpoonEquip
+    SPOON_SWING|SpoonSwing
+    SPOON_UNEQUIP|SpoonUnEquip
+    STAKE_BREAK|StakeBreak
+    STAKE_DROP|StakeDrop
+    STAKE_EQUIP|StakeEquip
+    STAKE_HIT|StakeHit
+    STAKE_SWING|StakeSwing
+    STAKE_UNEQUIP|StakeUnEquip
+    STAND_UP_CASTOR_CHAIR|StandUpCastorChair
+    STAND_UP_FABRIC|StandUpFabric
+    STAND_UP_LEATHER|StandUpLeather
+    STAND_UP_METAL|StandUpMetal
+    STAND_UP_PLASTIC|StandUpPlastic
+    STAND_UP_WOODEN|StandUpWooden
+    STEEL_BAR_BREAK|SteelBarBreak
+    STEEL_BAR_DROP|SteelBarDrop
+    STEEL_BAR_EQUIP|SteelBarEquip
+    STEEL_BAR_HALF_BREAK|SteelBarHalfBreak
+    STEEL_BAR_HALF_DROP|SteelBarHalfDrop
+    STEEL_BAR_HALF_EQUIP|SteelBarHalfEquip
+    STEEL_BAR_HALF_UNEQUIP|SteelBarHalfUnEquip
+    STEEL_BAR_HALF_HIT|SteelBarHalfHit
+    STEEL_BAR_HALF_SWING|SteelBarHalfSwing
+    STEEL_BAR_HIT|SteelBarHit
+    STEEL_BAR_SWING|SteelBarSwing
+    STEEL_BAR_UNEQUIP|SteelBarUnEquip
+    STEEL_ROD_HALF_BREAK|SteelRodHalfBreak
+    STEEL_ROD_HALF_DROP|SteelRodHalfDrop
+    STEEL_ROD_HALF_EQUIP|SteelRodHalfEquip
+    STEEL_ROD_HALF_HIT|SteelRodHalfHit
+    STEEL_ROD_HALF_SWING|SteelRodHalfSwing
+    STEEL_ROD_HALF_UNEQUIP|SteelRodHalfUnEquip
+    STONE_AXE_LARGE_BREAK|StoneAxeLargeBreak
+    STONE_AXE_LARGE_DROP|StoneAxeLargeDrop
+    STONE_AXE_LARGE_EQUIP|StoneAxeLargeEquip
+    STONE_AXE_LARGE_HIT|StoneAxeLargeHit
+    STONE_AXE_LARGE_SWING|StoneAxeLargeSwing
+    STONE_AXE_LARGE_UNEQUIP|StoneAxeLargeUnEquip
+    STONE_BREAK|StoneBreak
+    STONE_DROP|StoneDrop
+    STONE_EQUIP|StoneEquip
+    STONE_HAMMER_BREAK|StoneHammerBreak
+    STONE_HAMMER_DROP|StoneHammerDrop
+    STONE_HAMMER_EQUIP|StoneHammerEquip
+    STONE_HAMMER_HIT|StoneHammerHit
+    STONE_HAMMER_SWING|StoneHammerSwing
+    STONE_HAMMER_UNEQUIP|StoneHammerUnEquip
+    STONE_HIT|StoneHit
+    STONE_KNIFE_BREAK|StoneKnifeBreak
+    STONE_KNIFE_DROP|StoneKnifeDrop
+    STONE_KNIFE_EQUIP|StoneKnifeEquip
+    STONE_KNIFE_HIT|StoneKnifeHit
+    STONE_KNIFE_LONG_BREAK|StoneKnifeLongBreak
+    STONE_KNIFE_LONG_DROP|StoneKnifeLongDrop
+    STONE_KNIFE_LONG_EQUIP|StoneKnifeLongEquip
+    STONE_KNIFE_LONG_HIT|StoneKnifeLongHit
+    STONE_KNIFE_LONG_STAB|StoneKnifeLongStab
+    STONE_KNIFE_LONG_SWING|StoneKnifeLongSwing
+    STONE_KNIFE_LONG_UNEQUIP|StoneKnifeLongUnEquip
+    STONE_KNIFE_SWING|StoneKnifeSwing
+    STONE_KNIFE_UNEQUIP|StoneKnifeUnEquip
+    STONE_MAUL_BREAK|StoneMaulBreak
+    STONE_MAUL_DROP|StoneMaulDrop
+    STONE_MAUL_EQUIP|StoneMaulEquip
+    STONE_MAUL_HIT|StoneMaulHit
+    STONE_MAUL_SWING|StoneMaulSwing
+    STONE_MAUL_UNEQUIP|StoneMaulUnEquip
+    STONE_SPEAR_BREAK|StoneSpearBreak
+    STONE_SPEAR_DROP|StoneSpearDrop
+    STONE_SPEAR_EQUIP|StoneSpearEquip
+    STONE_SPEAR_HIT|StoneSpearHit
+    STONE_SPEAR_STAB|StoneSpearStab
+    STONE_SPEAR_SWING|StoneSpearSwing
+    STONE_SPEAR_UNEQUIP|StoneSpearUnEquip
+    STONE_SWING|StoneSwing
+    STONE_UNEQUIP|StoneUnEquip
+    STORE_ITEM_AMMUNITION_BOX|StoreItemAmmunitionBox
+    STORE_ITEM_BIOHAZARD_CONTAINER|StoreItemBiohazardContainer
+    STORE_ITEM_BRIEFCASE|StoreItemBriefcase
+    STORE_ITEM_BULKY_CONTAINER|StoreItemBulkyContainer
+    STORE_ITEM_BULKY_PROTECTIVE_CONTAINER|StoreItemBulkyProtectiveContainer
+    STORE_ITEM_BULLETS_BANDOLIER|StoreItemBulletsBandolier
+    STORE_ITEM_CARGO_VEST|StoreItemCargoVest
+    STORE_ITEM_CHINESE_TAKEOUT_BOX|StoreItemChineseTakeoutBox
+    STORE_ITEM_CLOTH_GUN_CASE|StoreItemClothGunCase
+    STORE_ITEM_COOKIE_JAR|StoreItemCookieJar
+    STORE_ITEM_COOKIE_JAR_TEDDY|StoreItemCookieJarTeddy
+    STORE_ITEM_COOLER|StoreItemCooler
+    STORE_ITEM_FABRIC_POUCH|StoreItemFabricPouch
+    STORE_ITEM_FIRST_AID_KIT_CAMPING|StoreItemFirstAidKitCamping
+    STORE_ITEM_FIRST_AID_KIT_MILITARY|StoreItemFirstAidKitMilitary
+    STORE_ITEM_FIRST_AID_MILITARY|StoreItemFirstAidMilitary
+    STORE_ITEM_HALLOWEEN_BUCKET|StoreItemHalloweenBucket
+    STORE_ITEM_HAT_BOX|StoreItemHatBox
+    STORE_ITEM_HIDE_FANNY_PACK|StoreItemHideFannyPack
+    STORE_ITEM_HOLLOW_BOOK|StoreItemHollowBook
+    STORE_ITEM_HUMIDOR|StoreItemHumidor
+    STORE_ITEM_HYDRATION_PACK|StoreItemHydrationPack
+    STORE_ITEM_INSTRUMENT_CASE_LARGE|StoreItemInstrumentCaseLarge
+    STORE_ITEM_INSTRUMENT_CASE_SMALL|StoreItemInstrumentCaseSmall
+    STORE_ITEM_KEY_RING|StoreItemKeyRing
+    STORE_ITEM_LEATHER_BAG|StoreItemLeatherBag
+    STORE_ITEM_MAKEUP_CASE|StoreItemMakeupCase
+    STORE_ITEM_MEDIUM_PLASTIC_BOX|StoreItemMediumPlasticBox
+    STORE_ITEM_METAL_TOOLBOX|StoreItemMetalToolbox
+    STORE_ITEM_PAPER_BAG|StoreItemPaperBag
+    STORE_ITEM_PARCEL_LARGE|StoreItemParcelLarge
+    STORE_ITEM_PARCEL_MEDIUM|StoreItemParcelMedium
+    STORE_ITEM_PARCEL_SMALL|StoreItemParcelSmall
+    STORE_ITEM_PENCIL_CASE|StoreItemPencilCase
+    STORE_ITEM_PHOTO_ALBUM|StoreItemPhotoAlbum
+    STORE_ITEM_PLASTIC_BAG|StoreItemPlasticBag
+    STORE_ITEM_PLAYER_INVENTORY|StoreItemPlayerInventory
+    STORE_ITEM_PRESENT_LARGE|StoreItemPresentLarge
+    STORE_ITEM_PRESENT_MEDIUM|StoreItemPresentMedium
+    STORE_ITEM_PRESENT_SMALL|StoreItemPresentSmall
+    STORE_ITEM_PRODUCE_BOX_LARGE|StoreItemProduceBoxLarge
+    STORE_ITEM_PRODUCE_BOX_MEDIUM|StoreItemProduceBoxMedium
+    STORE_ITEM_PRODUCE_BOX_SMALL|StoreItemProduceBoxSmall
+    STORE_ITEM_PROTECTIVE_CASE_LARGE|StoreItemProtectiveCaseLarge
+    STORE_ITEM_PROTECTIVE_CASE_MEDIUM|StoreItemProtectiveCaseMedium
+    STORE_ITEM_PROTECTIVE_CASE_SMALL|StoreItemProtectiveCaseSmall
+    STORE_ITEM_SACK|StoreItemSack
+    STORE_ITEM_SATCHEL|StoreItemSatchel
+    STORE_ITEM_SATCHEL_FISHING|StoreItemSatchelFishing
+    STORE_ITEM_SATCHEL_MAIL|StoreItemSatchelMail
+    STORE_ITEM_SATCHEL_MEDICAL|StoreItemSatchelMedical
+    STORE_ITEM_SATCHEL_MILITARY|StoreItemSatchelMilitary
+    STORE_ITEM_SHEET_SLING_BAG|StoreItemSheetSlingBag
+    STORE_ITEM_SHELLS_BANDOLIER|StoreItemShellsBandolier
+    STORE_ITEM_SHOE_BOX|StoreItemShoeBox
+    STORE_ITEM_SHOULDER_HOLSTER|StoreItemShoulderHolster
+    STORE_ITEM_SMALL_METAL_BOX|StoreItemSmallMetalBox
+    STORE_ITEM_SMALL_WOODEN_BOX|StoreItemSmallWoodenBox
+    STORE_ITEM_STYROFOAM_TAKEOUT_BOX|StoreItemStyrofoamTakeoutBox
+    STORE_ITEM_SUITCASE|StoreItemSuitcase
+    STORE_ITEM_TOOL_ROLL_FABRIC|StoreItemToolRollFabric
+    STORE_ITEM_TOOL_ROLL_LEATHER|StoreItemToolRollLeather
+    STORE_ITEM_TOTE_BAG|StoreItemToteBag
+    STORE_ITEM_WALLET|StoreItemWallet
+    STORE_ITEM_WICKER_BASKET|StoreItemWickerBasket
+    STOVE_DOOR_CLOSE|StoveDoorClose
+    STOVE_DOOR_OPEN|StoveDoorOpen
+    STOVE_RUNNING|StoveRunning
+    STOVE_TIMER|StoveTimer
+    STOVE_TIMER_EXPIRED|StoveTimerExpired
+    STOVE_TRANSFER_ITEM|StoveTransferItem
+    STREET_LIGHT_AMBIANCE|StreetLightAmbiance
+    STRIKE_WITH_FISHING_SPEAR|StrikeWithFishingSpear
+    SURFACE_SIT_DOWN|SurfaceSitDown
+    SURFACE_STAND_UP|SurfaceStandUp
+    SWALLOWING|Swallowing
+    SWITCH_BLADE_BREAK|SwitchBladeBreak
+    SWITCH_BLADE_DROP|SwitchBladeDrop
+    SWITCH_BLADE_EQUIP|SwitchBladeEquip
+    SWITCH_BLADE_HIT|SwitchBladeHit
+    SWITCH_BLADE_SWING|SwitchBladeSwing
+    SWITCH_BLADE_UNEQUIP|SwitchBladeUnequip
+    SWORD_BREAK|SwordBreak
+    SWORD_DROP|SwordDrop
+    SWORD_EQUIP|SwordEquip
+    SWORD_HIT|SwordHit
+    SWORD_SWING|SwordSwing
+    SWORD_UNEQUIP|SwordUnEquip
+    TABLE_LEG_BREAK|TableLegBreak
+    TABLE_LEG_BROKEN_BREAK|TableLegBrokenBreak
+    TABLE_LEG_BROKEN_DROP|TableLegBrokenDrop
+    TABLE_LEG_BROKEN_EQUIP|TableLegBrokenEquip
+    TABLE_LEG_BROKEN_HIT|TableLegBrokenHit
+    TABLE_LEG_BROKEN_NAILS_BREAK|TableLegBrokenNailsBreak
+    TABLE_LEG_BROKEN_NAILS_DROP|TableLegBrokenNailsDrop
+    TABLE_LEG_BROKEN_NAILS_EQUIP|TableLegBrokenNailsEquip
+    TABLE_LEG_BROKEN_NAILS_HIT|TableLegBrokenNailsHit
+    TABLE_LEG_BROKEN_NAILS_SWING|TableLegBrokenNailsSwing
+    TABLE_LEG_BROKEN_NAILS_UNEQUIP|TableLegBrokenNailsUnEquip
+    TABLE_LEG_BROKEN_SWING|TableLegBrokenSwing
+    TABLE_LEG_BROKEN_UNEQUIP|TableLegBrokenUnEquip
+    TABLE_LEG_CHAIN_BREAK|TableLegChainBreak
+    TABLE_LEG_CHAIN_DROP|TableLegChainDrop
+    TABLE_LEG_CHAIN_EQUIP|TableLegChainEquip
+    TABLE_LEG_CHAIN_UNEQUIP|TableLegChainUnEquip
+    TABLE_LEG_CHAIN_HIT|TableLegChainHit
+    TABLE_LEG_CHAIN_SWING|TableLegChainSwing
+    TABLE_LEG_DROP|TableLegDrop
+    TABLE_LEG_EQUIP|TableLegEquip
+    TABLE_LEG_HIT|TableLegHit
+    TABLE_LEG_NAILS_BREAK|TableLegNailsBreak
+    TABLE_LEG_NAILS_DROP|TableLegNailsDrop
+    TABLE_LEG_NAILS_EQUIP|TableLegNailsEquip
+    TABLE_LEG_NAILS_HIT|TableLegNailsHit
+    TABLE_LEG_NAILS_SWING|TableLegNailsSwing
+    TABLE_LEG_NAILS_UNEQUIP|TableLegNailsUnEquip
+    TABLE_LEG_SAW_BLADE_BREAK|TableLegSawBladeBreak
+    TABLE_LEG_SAW_BLADE_DROP|TableLegSawBladeDrop
+    TABLE_LEG_SAW_BLADE_EQUIP|TableLegSawBladeEquip
+    TABLE_LEG_SAW_BLADE_HIT|TableLegSawBladeHit
+    TABLE_LEG_SAW_BLADE_SWING|TableLegSawBladeSwing
+    TABLE_LEG_SAW_BLADE_UNEQUIP|TableLegSawBladeUnEquip
+    TABLE_LEG_SWING|TableLegSwing
+    TABLE_LEG_UNEQUIP|TableLegUnEquip
+    TAKE_CIGARETTE|TakeCigarette
+    TELEVISION_MUTE|TelevisionMute
+    TELEVISION_OFF|TelevisionOff
+    TELEVISION_ON|TelevisionOn
+    TELEVISION_STATIC|TelevisionStatic
+    TELEVISION_TEST_BEEP|TelevisionTestBeep
+    TELEVISION_UN_MUTE|TelevisionUnMute
+    TELEVISION_ZAP|TelevisionZap
+    TENNIS_RACKET_BREAK|TennisRacketBreak
+    TENNIS_RACKET_DROP|TennisRacketDrop
+    TENNIS_RACKET_EQUIP|TennisRacketEquip
+    TENNIS_RACKET_HIT|TennisRacketHit
+    TENNIS_RACKET_SWING|TennisRacketSwing
+    TENNIS_RACKET_UNEQUIP|TennisRacketUnEquip
+    TENT_AMBIANCE|TentAmbiance
+    TENT_CLOSE|TentClose
+    TENT_OPEN|TentOpen
+    TENT_TRANSFER_ITEM|TentTransferItem
+    TENT_PUT_UP|TentPutUp
+    TENT_TAKE_DOWN|TentTakeDown
+    THUNDER|Thunder
+    TIRE_IRON_BREAK|TireIronBreak
+    TIRE_IRON_DROP|TireIronDrop
+    TIRE_IRON_EQUIP|TireIronEquip
+    TIRE_IRON_HIT|TireIronHit
+    TIRE_IRON_SWING|TireIronSwing
+    TIRE_IRON_UNEQUIP|TireIronUnEquip
+    TOGGLE_STOVE|ToggleStove
+    TOGGLE_TEMP|ToggleTemp
+    TOOTHBRUSH_SHIV_BREAK|ToothbrushShivBreak
+    TOOTHBRUSH_SHIV_DROP|ToothbrushShivDrop
+    TOOTHBRUSH_SHIV_EQUIP|ToothbrushShivEquip
+    TOOTHBRUSH_SHIV_HIT|ToothbrushShivHit
+    TOOTHBRUSH_SHIV_STAB|ToothbrushShivStab
+    TOOTHBRUSH_SHIV_SWING|ToothbrushShivSwing
+    TOOTHBRUSH_SHIV_UNEQUIP|ToothbrushShivUnEquip
+    TRANSFER_LIQUID|TransferLiquid
+    TRAP_TIMER_EXPIRED|TrapTimerExpired
+    TRAP_TIMER_LOOP|TrapTimerLoop
+    TRAPPER_CARBINE_AIM_RELEASE|TrapperCarbineAimRelease
+    TRAPPER_CARBINE_BREAK|TrapperCarbineBreak
+    TRAPPER_CARBINE_BRING_TO_BEAR|TrapperCarbineBringToBear
+    TRAPPER_CARBINE_CARTRIDGE_FALL|TrapperCarbineCartridgeFall
+    TRAPPER_CARBINE_DROP|TrapperCarbineDrop
+    TRAPPER_CARBINE_EJECT_AMMO|TrapperCarbineEjectAmmo
+    TRAPPER_CARBINE_EJECT_AMMO_START|TrapperCarbineEjectAmmoStart
+    TRAPPER_CARBINE_EJECT_AMMO_STOP|TrapperCarbineEjectAmmoStop
+    TRAPPER_CARBINE_EQUIP|TrapperCarbineEquip
+    TRAPPER_CARBINE_INSERT_AMMO|TrapperCarbineInsertAmmo
+    TRAPPER_CARBINE_INSERT_AMMO_START|TrapperCarbineInsertAmmoStart
+    TRAPPER_CARBINE_INSERT_AMMO_STOP|TrapperCarbineInsertAmmoStop
+    TRAPPER_CARBINE_JAM|TrapperCarbineJam
+    TRAPPER_CARBINE_RACK|TrapperCarbineRack
+    TRAPPER_CARBINE_SHOOT|TrapperCarbineShoot
+    TRAPPER_CARBINE_UN_EQUIP|TrapperCarbineUnEquip
+    TREE_AMBIANCE|TreeAmbiance
+    TREE_BRANCH_2BREAK|TreeBranch2Break
+    TREE_BRANCH_2DROP|TreeBranch2Drop
+    TREE_BRANCH_2EQUIP|TreeBranch2Equip
+    TREE_BRANCH_2HIT|TreeBranch2Hit
+    TREE_BRANCH_2SWING|TreeBranch2Swing
+    TREE_BRANCH_2UNEQUIP|TreeBranch2UnEquip
+    TREE_BRANCH_BONE_BREAK|TreeBranchBoneBreak
+    TREE_BRANCH_BONE_DROP|TreeBranchBoneDrop
+    TREE_BRANCH_BONE_EQUIP|TreeBranchBoneEquip
+    TREE_BRANCH_BONE_HIT|TreeBranchBoneHit
+    TREE_BRANCH_BONE_SWING|TreeBranchBoneSwing
+    TREE_BRANCH_BONE_UNEQUIP|TreeBranchBoneUnEquip
+    TREE_BRANCH_BREAK|TreeBranchBreak
+    TREE_BRANCH_DROP|TreeBranchDrop
+    TREE_BRANCH_EQUIP|TreeBranchEquip
+    TREE_BRANCH_HIT|TreeBranchHit
+    TREE_BRANCH_SWING|TreeBranchSwing
+    TREE_BRANCH_UNEQUIP|TreeBranchUnEquip
+    TRIP_OVER_OBSTACLE|TripOverObstacle
+    TRUMPET_BREAK|TrumpetBreak
+    TRUMPET_DROP|TrumpetDrop
+    TRUMPET_EQUIP|TrumpetEquip
+    TRUMPET_HIT|TrumpetHit
+    TRUMPET_SWING|TrumpetSwing
+    TRUMPET_UNEQUIP|TrumpetUnEquip
+    TUNE_IN|TuneIn
+    TUTORIAL_ZOMBIE|TutorialZombie
+    UIACHIEVEMENT|UIAchievement
+    UIACTIVATE_BUTTON|UIActivateButton
+    UIACTIVATE_MAIN_MENU_ITEM|UIActivateMainMenuItem
+    UIACTIVATE_PLAY_BUTTON|UIActivatePlayButton
+    UIACTIVATE_TAB|UIActivateTab
+    UICLICK_TO_START|UIClickToStart
+    UIHIGHLIGHT_MAIN_MENU_ITEM|UIHighlightMainMenuItem
+    UIOBJECT_MENU_ENTER|UIObjectMenuEnter
+    UIOBJECT_MENU_OBJECT_PICKUP|UIObjectMenuObjectPickup
+    UIOBJECT_MENU_OBJECT_PLACE|UIObjectMenuObjectPlace
+    UIOBJECT_MENU_OBJECT_ROTATE|UIObjectMenuObjectRotate
+    UIOBJECT_MENU_OBJECT_ROTATE_OUTLINE|UIObjectMenuObjectRotateOutline
+    UIPAUSE_MENU_ENTER|UIPauseMenuEnter
+    UIPAUSE_MENU_EXIT|UIPauseMenuExit
+    UISELECT_LIST_ITEM|UISelectListItem
+    UITOGGLE_COMBO_BOX|UIToggleComboBox
+    UITOGGLE_TICK_BOX|UIToggleTickBox
+    UIVEHICLE_MENU_CLOSE|UIVehicleMenuClose
+    UIVEHICLE_MENU_OPEN|UIVehicleMenuOpen
+    UMBRELLA_BREAK|UmbrellaBreak
+    UMBRELLA_DROP|UmbrellaDrop
+    UMBRELLA_EQUIP|UmbrellaEquip
+    UMBRELLA_HIT|UmbrellaHit
+    UMBRELLA_SWING|UmbrellaSwing
+    UMBRELLA_UNEQUIP|UmbrellaUnEquip
+    UNLOCK_DOOR|UnlockDoor
+    UNLOCK_VEHICLE_DOOR|UnlockVehicleDoor
+    UNLOCK_VEHICLE_DOOR_JEEP|UnlockVehicleDoorJeep
+    UNLOCK_VEHICLE_DOOR_SPORTS_CAR|UnlockVehicleDoorSportsCar
+    UNLOCK_VEHICLE_DOOR_STANDARD|UnlockVehicleDoorStandard
+    UNLOCK_VEHICLE_DOOR_VAN|UnlockVehicleDoorVan
+    USE_LIGHTER|UseLighter
+    USE_MATCH|UseMatch
+    VEHICLE_ACBUTTON|VehicleACButton
+    VEHICLE_ACSET_TEMPERATURE|VehicleACSetTemperature
+    VEHICLE_ADD_FUEL|VehicleAddFuel
+    VEHICLE_ADD_FUEL_FROM_CANISTER|VehicleAddFuelFromCanister
+    VEHICLE_ADD_FUEL_FROM_GAS_PUMP|VehicleAddFuelFromGasPump
+    VEHICLE_ALARM_A|VehicleAlarmA
+    VEHICLE_ALARM_B|VehicleAlarmB
+    VEHICLE_ALARM_C|VehicleAlarmC
+    VEHICLE_ALARM_D|VehicleAlarmD
+    VEHICLE_ALARM_E|VehicleAlarmE
+    VEHICLE_ALARM_JEEP|VehicleAlarmJeep
+    VEHICLE_ALARM_SPORTS_CAR|VehicleAlarmSportsCar
+    VEHICLE_ALARM_STANDARD|VehicleAlarmStandard
+    VEHICLE_ALARM_VAN|VehicleAlarmVan
+    VEHICLE_AMBIANCE|VehicleAmbiance
+    VEHICLE_BACK_UP_BEEPER|VehicleBackUpBeeper
+    VEHICLE_CARSEAT_TRANSFER_ITEM|VehicleCarseatTransferItem
+    VEHICLE_CHANGE_SEAT|VehicleChangeSeat
+    VEHICLE_CRASH|VehicleCrash
+    VEHICLE_CRASH_1|VehicleCrash1
+    VEHICLE_CRASH_2|VehicleCrash2
+    VEHICLE_DOOR_ALARM|VehicleDoorAlarm
+    VEHICLE_DOOR_CLOSE|VehicleDoorClose
+    VEHICLE_DOOR_CLOSE_JEEP|VehicleDoorCloseJeep
+    VEHICLE_DOOR_CLOSE_SPORTS_CAR|VehicleDoorCloseSportsCar
+    VEHICLE_DOOR_CLOSE_STANDARD|VehicleDoorCloseStandard
+    VEHICLE_DOOR_CLOSE_VAN|VehicleDoorCloseVan
+    VEHICLE_DOOR_IS_LOCKED|VehicleDoorIsLocked
+    VEHICLE_DOOR_IS_LOCKED_JEEP|VehicleDoorIsLockedJeep
+    VEHICLE_DOOR_IS_LOCKED_SPORTS_CAR|VehicleDoorIsLockedSportsCar
+    VEHICLE_DOOR_IS_LOCKED_STANDARD|VehicleDoorIsLockedStandard
+    VEHICLE_DOOR_IS_LOCKED_VAN|VehicleDoorIsLockedVan
+    VEHICLE_DOOR_OPEN|VehicleDoorOpen
+    VEHICLE_DOOR_OPEN_JEEP|VehicleDoorOpenJeep
+    VEHICLE_DOOR_OPEN_SPORTS_CAR|VehicleDoorOpenSportsCar
+    VEHICLE_DOOR_OPEN_STANDARD|VehicleDoorOpenStandard
+    VEHICLE_DOOR_OPEN_VAN|VehicleDoorOpenVan
+    VEHICLE_ENGINE_CAR_LUXURY|VehicleEngineCarLuxury
+    VEHICLE_ENGINE_CAR_NORMAL|VehicleEngineCarNormal
+    VEHICLE_ENGINE_CAR_STATION_WAGON|VehicleEngineCarStationWagon
+    VEHICLE_ENGINE_DEFAULT|VehicleEngineDefault
+    VEHICLE_ENGINE_FAILURE_DAMAGE|VehicleEngineFailureDamage
+    VEHICLE_ENGINE_JEEP|VehicleEngineJeep
+    VEHICLE_ENGINE_MODERN_CAR|VehicleEngineModernCar
+    VEHICLE_ENGINE_MODERN_CAR_02|VehicleEngineModernCar02
+    VEHICLE_ENGINE_OFF_ROAD|VehicleEngineOffRoad
+    VEHICLE_ENGINE_PICK_UP_TRUCK|VehicleEnginePickUpTruck
+    VEHICLE_ENGINE_PICK_UP_VAN|VehicleEnginePickUpVan
+    VEHICLE_ENGINE_SMALL_CAR|VehicleEngineSmallCar
+    VEHICLE_ENGINE_SMALL_CAR_02|VehicleEngineSmallCar02
+    VEHICLE_ENGINE_SPORTS_CAR|VehicleEngineSportsCar
+    VEHICLE_ENGINE_STANDARD|VehicleEngineStandard
+    VEHICLE_ENGINE_STEP_VAN|VehicleEngineStepVan
+    VEHICLE_ENGINE_SUV|VehicleEngineSUV
+    VEHICLE_ENGINE_VAN|VehicleEngineVan
+    VEHICLE_GLOVEBOX_CLOSE|VehicleGloveboxClose
+    VEHICLE_GLOVEBOX_OPEN|VehicleGloveboxOpen
+    VEHICLE_GLOVEBOX_TRANSFER_ITEM|VehicleGloveboxTransferItem
+    VEHICLE_GO_TO_SLEEP|VehicleGoToSleep
+    VEHICLE_HAND_BRAKE|VehicleHandBrake
+    VEHICLE_HAND_BRAKE_CHUNKY|VehicleHandBrakeChunky
+    VEHICLE_HEADLIGHTS_OFF|VehicleHeadlightsOff
+    VEHICLE_HEADLIGHTS_ON|VehicleHeadlightsOn
+    VEHICLE_HIT_CHARACTER|VehicleHitCharacter
+    VEHICLE_HIT_HEDGE|VehicleHitHedge
+    VEHICLE_HIT_OBJECT|VehicleHitObject
+    VEHICLE_HIT_TREE|VehicleHitTree
+    VEHICLE_HOOD_CLOSE|VehicleHoodClose
+    VEHICLE_HOOD_CLOSE_END|VehicleHoodCloseEnd
+    VEHICLE_HOOD_CLOSE_JEEP|VehicleHoodCloseJeep
+    VEHICLE_HOOD_CLOSE_JEEP_END|VehicleHoodCloseJeepEnd
+    VEHICLE_HOOD_CLOSE_JEEP_START|VehicleHoodCloseJeepStart
+    VEHICLE_HOOD_CLOSE_SPORTS_CAR|VehicleHoodCloseSportsCar
+    VEHICLE_HOOD_CLOSE_SPORTS_CAR_END|VehicleHoodCloseSportsCarEnd
+    VEHICLE_HOOD_CLOSE_SPORTS_CAR_START|VehicleHoodCloseSportsCarStart
+    VEHICLE_HOOD_CLOSE_STANDARD|VehicleHoodCloseStandard
+    VEHICLE_HOOD_CLOSE_STANDARD_END|VehicleHoodCloseStandardEnd
+    VEHICLE_HOOD_CLOSE_STANDARD_START|VehicleHoodCloseStandardStart
+    VEHICLE_HOOD_CLOSE_START|VehicleHoodCloseStart
+    VEHICLE_HOOD_CLOSE_VAN|VehicleHoodCloseVan
+    VEHICLE_HOOD_CLOSE_VAN_END|VehicleHoodCloseVanEnd
+    VEHICLE_HOOD_CLOSE_VAN_START|VehicleHoodCloseVanStart
+    VEHICLE_HOOD_OPEN|VehicleHoodOpen
+    VEHICLE_HOOD_OPEN_JEEP|VehicleHoodOpenJeep
+    VEHICLE_HOOD_OPEN_SPORTS_CAR|VehicleHoodOpenSportsCar
+    VEHICLE_HOOD_OPEN_VAN|VehicleHoodOpenVan
+    VEHICLE_HORN|VehicleHorn
+    VEHICLE_HORN_JEEP|VehicleHornJeep
+    VEHICLE_HORN_SPORTS_CAR|VehicleHornSportsCar
+    VEHICLE_HORN_STANDARD|VehicleHornStandard
+    VEHICLE_HORN_VAN|VehicleHornVan
+    VEHICLE_HOTWIRE_FAIL|VehicleHotwireFail
+    VEHICLE_HOTWIRE_START|VehicleHotwireStart
+    VEHICLE_HOTWIRE_SUCCESS|VehicleHotwireSuccess
+    VEHICLE_IGNITION_FAIL_CAR_LUXURY|VehicleIgnitionFailCarLuxury
+    VEHICLE_IGNITION_FAIL_CAR_NORMAL|VehicleIgnitionFailCarNormal
+    VEHICLE_IGNITION_FAIL_CAR_STATION_WAGON|VehicleIgnitionFailCarStationWagon
+    VEHICLE_IGNITION_FAIL_DEFAULT|VehicleIgnitionFailDefault
+    VEHICLE_IGNITION_FAIL_JEEP|VehicleIgnitionFailJeep
+    VEHICLE_IGNITION_FAIL_MODERN_CAR|VehicleIgnitionFailModernCar
+    VEHICLE_IGNITION_FAIL_MODERN_CAR_02|VehicleIgnitionFailModernCar02
+    VEHICLE_IGNITION_FAIL_OFF_ROAD|VehicleIgnitionFailOffRoad
+    VEHICLE_IGNITION_FAIL_PICK_UP_TRUCK|VehicleIgnitionFailPickUpTruck
+    VEHICLE_IGNITION_FAIL_PICK_UP_VAN|VehicleIgnitionFailPickUpVan
+    VEHICLE_IGNITION_FAIL_SMALL_CAR|VehicleIgnitionFailSmallCar
+    VEHICLE_IGNITION_FAIL_SMALL_CAR_02|VehicleIgnitionFailSmallCar02
+    VEHICLE_IGNITION_FAIL_SPORTS_CAR|VehicleIgnitionFailSportsCar
+    VEHICLE_IGNITION_FAIL_STANDARD|VehicleIgnitionFailStandard
+    VEHICLE_IGNITION_FAIL_STEP_VAN|VehicleIgnitionFailStepVan
+    VEHICLE_IGNITION_FAIL_SUV|VehicleIgnitionFailSUV
+    VEHICLE_IGNITION_FAIL_VAN|VehicleIgnitionFailVan
+    VEHICLE_INSERT_IGNITION_KEY|VehicleInsertIgnitionKey
+    VEHICLE_RADIO_BUTTON|VehicleRadioButton
+    VEHICLE_RADIO_PROGRAM|VehicleRadioProgram
+    VEHICLE_RADIO_STATIC|VehicleRadioStatic
+    VEHICLE_RADIO_TUNE_IN|VehicleRadioTuneIn
+    VEHICLE_RADIO_ZAP|VehicleRadioZap
+    VEHICLE_REMOVE_IGNITION_KEY|VehicleRemoveIgnitionKey
+    VEHICLE_RUNNING_OUT_OF_GAS|VehicleRunningOutOfGas
+    VEHICLE_RUN_OVER_BODY|VehicleRunOverBody
+    VEHICLE_SCRAPE_PAST_PLANT|VehicleScrapePastPlant
+    VEHICLE_SET_LIGHTS|VehicleSetLights
+    VEHICLE_SET_SIREN|VehicleSetSiren
+    VEHICLE_SIREN|VehicleSiren
+    VEHICLE_SIREN_ALARM|VehicleSirenAlarm
+    VEHICLE_SIREN_WALL|VehicleSirenWall
+    VEHICLE_SIREN_YELP|VehicleSirenYelp
+    VEHICLE_TIRE_EXPLODE|VehicleTireExplode
+    VEHICLE_TOW_ATTACH|VehicleTowAttach
+    VEHICLE_TOW_DETACH|VehicleTowDetach
+    VEHICLE_TRUNK_CLOSE|VehicleTrunkClose
+    VEHICLE_TRUNK_CLOSE_END|VehicleTrunkCloseEnd
+    VEHICLE_TRUNK_CLOSE_JEEP|VehicleTrunkCloseJeep
+    VEHICLE_TRUNK_CLOSE_JEEP_END|VehicleTrunkCloseJeepEnd
+    VEHICLE_TRUNK_CLOSE_JEEP_START|VehicleTrunkCloseJeepStart
+    VEHICLE_TRUNK_CLOSE_SPORTS_CAR|VehicleTrunkCloseSportsCar
+    VEHICLE_TRUNK_CLOSE_SPORTS_CAR_END|VehicleTrunkCloseSportsCarEnd
+    VEHICLE_TRUNK_CLOSE_SPORTS_CAR_START|VehicleTrunkCloseSportsCarStart
+    VEHICLE_TRUNK_CLOSE_STANDARD|VehicleTrunkCloseStandard
+    VEHICLE_TRUNK_CLOSE_STANDARD_END|VehicleTrunkCloseStandardEnd
+    VEHICLE_TRUNK_CLOSE_STANDARD_START|VehicleTrunkCloseStandardStart
+    VEHICLE_TRUNK_CLOSE_START|VehicleTrunkCloseStart
+    VEHICLE_TRUNK_CLOSE_VAN|VehicleTrunkCloseVan
+    VEHICLE_TRUNK_CLOSE_VAN_END|VehicleTrunkCloseVanEnd
+    VEHICLE_TRUNK_CLOSE_VAN_START|VehicleTrunkCloseVanStart
+    VEHICLE_TRUNK_LOCK_JEEP|VehicleTrunkLockJeep
+    VEHICLE_TRUNK_LOCK_SPORTS_CAR|VehicleTrunkLockSportsCar
+    VEHICLE_TRUNK_LOCK_STANDARD|VehicleTrunkLockStandard
+    VEHICLE_TRUNK_LOCK_VAN|VehicleTrunkLockVan
+    VEHICLE_TRUNK_OPEN|VehicleTrunkOpen
+    VEHICLE_TRUNK_OPEN_JEEP|VehicleTrunkOpenJeep
+    VEHICLE_TRUNK_OPEN_SPORTS_CAR|VehicleTrunkOpenSportsCar
+    VEHICLE_TRUNK_OPEN_STANDARD|VehicleTrunkOpenStandard
+    VEHICLE_TRUNK_OPEN_VAN|VehicleTrunkOpenVan
+    VEHICLE_TRUNK_TRANSFER_ITEM|VehicleTrunkTransferItem
+    VEHICLE_TRUNK_UNLOCK_JEEP|VehicleTrunkUnlockJeep
+    VEHICLE_TRUNK_UNLOCK_SPORTS_CAR|VehicleTrunkUnlockSportsCar
+    VEHICLE_TRUNK_UNLOCK_STANDARD|VehicleTrunkUnlockStandard
+    VEHICLE_TRUNK_UNLOCK_VAN|VehicleTrunkUnlockVan
+    VEHICLE_WHEEL_TURN_MODERN_CAR|VehicleWheelTurnModernCar
+    VEHICLE_WINDOW_ELECTRIC_CLOSE|VehicleWindowElectricClose
+    VEHICLE_WINDOW_ELECTRIC_OPEN|VehicleWindowElectricOpen
+    VEHICLE_WINDOW_HANDLE_CLOSE|VehicleWindowHandleClose
+    VEHICLE_WINDOW_HANDLE_OPEN|VehicleWindowHandleOpen
+    VEHICLE_WINDOW_SMASH|VehicleWindowSmash
+    VENDING_MACHINE_CLOSE|VendingMachineClose
+    VENDING_MACHINE_OPEN|VendingMachineOpen
+    VENDING_MACHINE_TRANSFER_ITEM|VendingMachineTransferItem
+    VENTILATION_SMALL_AMBIENCE|VentilationSmallAmbience
+    VENTILATION_LARGE_AMBIENCE|VentilationLargeAmbience
+    VIOLIN_BREAK|ViolinBreak
+    VIOLIN_DROP|ViolinDrop
+    VIOLIN_EQUIP|ViolinEquip
+    VIOLIN_HIT|ViolinHit
+    VIOLIN_SWING|ViolinSwing
+    VIOLIN_UNEQUIP|ViolinUnEquip
+    VOICE_FEMALE|VoiceFemale
+    VOICE_FEMALE_APPLY_BANDAGE|VoiceFemaleApplyBandage
+    VOICE_FEMALE_CLIMB_WINDOW|VoiceFemaleClimbWindow
+    VOICE_FEMALE_CORPSE_DRAGGING|VoiceFemaleCorpseDragging
+    VOICE_FEMALE_CORPSE_HIGH_EFFORT|VoiceFemaleCorpseHighEffort
+    VOICE_FEMALE_CORPSE_LOW_EFFORT|VoiceFemaleCorpseLowEffort
+    VOICE_FEMALE_COUGH|VoiceFemaleCough
+    VOICE_FEMALE_DEATH_ALONE|VoiceFemaleDeathAlone
+    VOICE_FEMALE_DEATH_EATEN|VoiceFemaleDeathEaten
+    VOICE_FEMALE_DEATH_FALL|VoiceFemaleDeathFall
+    VOICE_FEMALE_DRUNK_HIC|VoiceFemaleDrunkHic
+    VOICE_FEMALE_EXERCISE|VoiceFemaleExercise
+    VOICE_FEMALE_FREEZE_SHIVER|VoiceFemaleFreezeShiver
+    VOICE_FEMALE_JUMP_HIGH|VoiceFemaleJumpHigh
+    VOICE_FEMALE_JUMP_LOW|VoiceFemaleJumpLow
+    VOICE_FEMALE_LURE_CMON|VoiceFemaleLureCmon
+    VOICE_FEMALE_LURE_TSK|VoiceFemaleLureTsk
+    VOICE_FEMALE_MELEE_ATTACK|VoiceFemaleMeleeAttack
+    VOICE_FEMALE_MELEE_ATTACK_HEAVY|VoiceFemaleMeleeAttackHeavy
+    VOICE_FEMALE_MELEE_SHOVE|VoiceFemaleMeleeShove
+    VOICE_FEMALE_MELEE_STAB|VoiceFemaleMeleeStab
+    VOICE_FEMALE_MELEE_STAB_ON_GROUND|VoiceFemaleMeleeStabOnGround
+    VOICE_FEMALE_MELEE_STOMP|VoiceFemaleMeleeStomp
+    VOICE_FEMALE_MUFFLED_COUGH|VoiceFemaleMuffledCough
+    VOICE_FEMALE_PAIN_FROM_BITE|VoiceFemalePainFromBite
+    VOICE_FEMALE_PAIN_FROM_FALL_HIGH|VoiceFemalePainFromFallHigh
+    VOICE_FEMALE_PAIN_FROM_FALL_LOW|VoiceFemalePainFromFallLow
+    VOICE_FEMALE_PAIN_FROM_GLASS_CUT|VoiceFemalePainFromGlassCut
+    VOICE_FEMALE_PAIN_FROM_HIT_BLUNT|VoiceFemalePainFromHitBlunt
+    VOICE_FEMALE_PAIN_FROM_LACERATE|VoiceFemalePainFromLacerate
+    VOICE_FEMALE_PAIN_FROM_RUN_INTO_WALL|VoiceFemalePainFromRunIntoWall
+    VOICE_FEMALE_PAIN_FROM_SCRATCH|VoiceFemalePainFromScratch
+    VOICE_FEMALE_PAIN_MOODLE|VoiceFemalePainMoodle
+    VOICE_FEMALE_SHOUT_HEY|VoiceFemaleShoutHey
+    VOICE_FEMALE_SHOUT_MEGAPHONE_HEY|VoiceFemaleShoutMegaphoneHey
+    VOICE_FEMALE_SIGH_BORED|VoiceFemaleSighBored
+    VOICE_FEMALE_SIGH_RELIEFED|VoiceFemaleSighReliefed
+    VOICE_FEMALE_SIGH_SAD|VoiceFemaleSighSad
+    VOICE_FEMALE_SLEEP|VoiceFemaleSleep
+    VOICE_FEMALE_SMOKE|VoiceFemaleSmoke
+    VOICE_FEMALE_SNEEZE_HEAVY|VoiceFemaleSneezeHeavy
+    VOICE_FEMALE_SNEEZE_LIGHT|VoiceFemaleSneezeLight
+    VOICE_FEMALE_VOMIT|VoiceFemaleVomit
+    VOICE_FEMALE_WHISPER_HEY|VoiceFemaleWhisperHey
+    VOICE_FEMALE_WHISPER_MEGAPHONE_HEY|VoiceFemaleWhisperMegaphoneHey
+    VOICE_FEMALE_WHISPER_MEGAPHONE_PSST|VoiceFemaleWhisperMegaphonePsst
+    VOICE_FEMALE_WHISPER_PSST|VoiceFemaleWhisperPsst
+    VOICE_MALE|VoiceMale
+    VOICE_MALE_APPLY_BANDAGE|VoiceMaleApplyBandage
+    VOICE_MALE_CLIMB_WINDOW|VoiceMaleClimbWindow
+    VOICE_MALE_CORPSE_DRAGGING|VoiceMaleCorpseDragging
+    VOICE_MALE_CORPSE_HIGH_EFFORT|VoiceMaleCorpseHighEffort
+    VOICE_MALE_CORPSE_LOW_EFFORT|VoiceMaleCorpseLowEffort
+    VOICE_MALE_COUGH|VoiceMaleCough
+    VOICE_MALE_DEATH_ALONE|VoiceMaleDeathAlone
+    VOICE_MALE_DEATH_EATEN|VoiceMaleDeathEaten
+    VOICE_MALE_DEATH_FALL|VoiceMaleDeathFall
+    VOICE_MALE_DRUNK_HIC|VoiceMaleDrunkHic
+    VOICE_MALE_EXERCISE|VoiceMaleExercise
+    VOICE_MALE_FREEZE_SHIVER|VoiceMaleFreezeShiver
+    VOICE_MALE_JUMP_HIGH|VoiceMaleJumpHigh
+    VOICE_MALE_JUMP_LOW|VoiceMaleJumpLow
+    VOICE_MALE_LURE_CMON|VoiceMaleLureCmon
+    VOICE_MALE_LURE_TSK|VoiceMaleLureTsk
+    VOICE_MALE_MELEE_ATTACK|VoiceMaleMeleeAttack
+    VOICE_MALE_MELEE_ATTACK_HEAVY|VoiceMaleMeleeAttackHeavy
+    VOICE_MALE_MELEE_SHOVE|VoiceMaleMeleeShove
+    VOICE_MALE_MELEE_STAB|VoiceMaleMeleeStab
+    VOICE_MALE_MELEE_STAB_ON_GROUND|VoiceMaleMeleeStabOnGround
+    VOICE_MALE_MELEE_STOMP|VoiceMaleMeleeStomp
+    VOICE_MALE_MUFFLED_COUGH|VoiceMaleMuffledCough
+    VOICE_MALE_PAIN_FROM_BITE|VoiceMalePainFromBite
+    VOICE_MALE_PAIN_FROM_FALL_HIGH|VoiceMalePainFromFallHigh
+    VOICE_MALE_PAIN_FROM_FALL_LOW|VoiceMalePainFromFallLow
+    VOICE_MALE_PAIN_FROM_GLASS_CUT|VoiceMalePainFromGlassCut
+    VOICE_MALE_PAIN_FROM_HIT_BLUNT|VoiceMalePainFromHitBlunt
+    VOICE_MALE_PAIN_FROM_LACERATE|VoiceMalePainFromLacerate
+    VOICE_MALE_PAIN_FROM_RUN_INTO_WALL|VoiceMalePainFromRunIntoWall
+    VOICE_MALE_PAIN_FROM_SCRATCH|VoiceMalePainFromScratch
+    VOICE_MALE_PAIN_MOODLE|VoiceMalePainMoodle
+    VOICE_MALE_SHOUT_HEY|VoiceMaleShoutHey
+    VOICE_MALE_SHOUT_MEGAPHONE_HEY|VoiceMaleShoutMegaphoneHey
+    VOICE_MALE_SIGH_BORED|VoiceMaleSighBored
+    VOICE_MALE_SIGH_RELIEFED|VoiceMaleSighReliefed
+    VOICE_MALE_SIGH_SAD|VoiceMaleSighSad
+    VOICE_MALE_SLEEP|VoiceMaleSleep
+    VOICE_MALE_SMOKE|VoiceMaleSmoke
+    VOICE_MALE_SNEEZE_HEAVY|VoiceMaleSneezeHeavy
+    VOICE_MALE_SNEEZE_LIGHT|VoiceMaleSneezeLight
+    VOICE_MALE_VOMIT|VoiceMaleVomit
+    VOICE_MALE_WHISPER_HEY|VoiceMaleWhisperHey
+    VOICE_MALE_WHISPER_MEGAPHONE_HEY|VoiceMaleWhisperMegaphoneHey
+    VOICE_MALE_WHISPER_MEGAPHONE_PSST|VoiceMaleWhisperMegaphonePsst
+    VOICE_MALE_WHISPER_PSST|VoiceMaleWhisperPsst
+    WARDROBE_WOOD_LARGE_CLOSE|WardrobeWoodLargeClose
+    WARDROBE_WOOD_LARGE_OPEN|WardrobeWoodLargeOpen
+    WARDROBE_WOOD_LARGE_TRANSFER_ITEM|WardrobeWoodLargeTransferItem
+    WASH_CLOTHING|WashClothing
+    WASH_YOURSELF|WashYourself
+    WASHING_MACHINE_CLOSE|WashingMachineClose
+    WASHING_MACHINE_OPEN|WashingMachineOpen
+    WASHING_MACHINE_TRANSFER_ITEM|WashingMachineTransferItem
+    WATCH_ALARM_LOOP|WatchAlarmLoop
+    WATER_CROPS|WaterCrops
+    WATER_DISPENSER_ADD_BOTTLE|WaterDispenserAddBottle
+    WATER_DISPENSER_REMOVE_BOTTLE|WaterDispenserRemoveBottle
+    WATER_DRIP|WaterDrip
+    WATER_TOWER_AMBIENCE|WaterTowerAmbience
+    WINDOW_AMBIANCE|WindowAmbiance
+    WINDOW_IS_LOCKED|WindowIsLocked
+    WINDOW_RATTLE|WindowRattle
+    WINDOW_WIND|WindowWind
+    WOODEN_LANCE_BREAK|WoodenLanceBreak
+    WOODEN_LANCE_EQUIP|WoodenLanceEquip
+    WOODEN_LANCE_HIT|WoodenLanceHit
+    WOODEN_LANCE_STAB|WoodenLanceStab
+    WOODEN_LANCE_SWING|WoodenLanceSwing
+    WOODEN_LANCE_UNEQUIP|WoodenLanceUnEquip
+    WOODEN_MALLET_BREAK|WoodenMalletBreak
+    WOODEN_MALLET_DROP|WoodenMalletDrop
+    WOODEN_MALLET_EQUIP|WoodenMalletEquip
+    WOODEN_MALLET_HIT|WoodenMalletHit
+    WOODEN_MALLET_SWING|WoodenMalletSwing
+    WOODEN_MALLET_UNEQUIP|WoodenMalletUnEquip
+    WOODEN_STICK_BREAK|WoodenStickBreak
+    WOODEN_STICK_CAN_BREAK|WoodenStickCanBreak
+    WOODEN_STICK_CAN_DROP|WoodenStickCanDrop
+    WOODEN_STICK_CAN_EQUIP|WoodenStickCanEquip
+    WOODEN_STICK_CAN_HIT|WoodenStickCanHit
+    WOODEN_STICK_CAN_SWING|WoodenStickCanSwing
+    WOODEN_STICK_CAN_UNEQUIP|WoodenStickCanUnEquip
+    WOODEN_STICK_DROP|WoodenStickDrop
+    WOODEN_STICK_EQUIP|WoodenStickEquip
+    WOODEN_STICK_HIT|WoodenStickHit
+    WOODEN_STICK_SWING|WoodenStickSwing
+    WOODEN_STICK_UNEQUIP|WoodenStickUnEquip
+    WOOD_AXE_BREAK|WoodAxeBreak
+    WOOD_AXE_DROP|WoodAxeDrop
+    WOOD_AXE_EQUIP|WoodAxeEquip
+    WOOD_AXE_HIT|WoodAxeHit
+    WOOD_AXE_SWING|WoodAxeSwing
+    WOOD_AXE_UNEQUIP|WoodAxeUnEquip
+    WOOD_DOOR_BLOCKED|WoodDoorBlocked
+    WOOD_DOOR_BREAK|WoodDoorBreak
+    WOOD_DOOR_CLOSE|WoodDoorClose
+    WOOD_DOOR_CREAK|WoodDoorCreak
+    WOOD_DOOR_CREAKS|WoodDoorCreaks
+    WOOD_DOOR_LOCK|WoodDoorLock
+    WOOD_DOOR_LOCKED|WoodDoorLocked
+    WOOD_DOOR_OPEN|WoodDoorOpen
+    WOOD_DOOR_UNLOCK|WoodDoorUnlock
+    WOOD_GATE_BLOCKED|WoodGateBlocked
+    WOOD_GATE_BREAK|WoodGateBreak
+    WOOD_GATE_CLOSE|WoodGateClose
+    WOOD_GATE_LOCK|WoodGateLock
+    WOOD_GATE_LOCKED|WoodGateLocked
+    WOOD_GATE_OPEN|WoodGateOpen
+    WOOD_GATE_SMALL_BLOCKED|WoodGateSmallBlocked
+    WOOD_GATE_SMALL_BREAK|WoodGateSmallBreak
+    WOOD_GATE_SMALL_CLOSE|WoodGateSmallClose
+    WOOD_GATE_SMALL_LOCK|WoodGateSmallLock
+    WOOD_GATE_SMALL_LOCKED|WoodGateSmallLocked
+    WOOD_GATE_SMALL_OPEN|WoodGateSmallOpen
+    WOOD_GATE_SMALL_UNLOCK|WoodGateSmallUnlock
+    WOOD_GATE_UNLOCK|WoodGateUnlock
+    WOOD_LOG_GATE_BLOCKED|WoodLogGateBlocked
+    WOOD_LOG_GATE_BREAK|WoodLogGateBreak
+    WOOD_LOG_GATE_CLOSE|WoodLogGateClose
+    WOOD_LOG_GATE_LOCK|WoodLogGateLock
+    WOOD_LOG_GATE_LOCKED|WoodLogGateLocked
+    WOOD_LOG_GATE_OPEN|WoodLogGateOpen
+    WOOD_LOG_GATE_UNLOCK|WoodLogGateUnlock
+    WOOD_SHACK_DOOR_BLOCKED|WoodShackDoorBlocked
+    WOOD_SHACK_DOOR_BREAK|WoodShackDoorBreak
+    WOOD_SHACK_DOOR_CLOSE|WoodShackDoorClose
+    WOOD_SHACK_DOOR_CREAK|WoodShackDoorCreak
+    WOOD_SHACK_DOOR_LOCK|WoodShackDoorLock
+    WOOD_SHACK_DOOR_LOCKED|WoodShackDoorLocked
+    WOOD_SHACK_DOOR_OPEN|WoodShackDoorOpen
+    WOOD_SHACK_DOOR_UNLOCK|WoodShackDoorUnlock
+    WORLD_AMBIANCE|WorldAmbiance
+    WORLD_EVENT_ELECTRICITY_SHUTDOWN|WorldEventElectricityShutdown
+    WRENCH_BREAK|WrenchBreak
+    WRENCH_DROP|WrenchDrop
+    WRENCH_EQUIP|WrenchEquip
+    WRENCH_HIT|WrenchHit
+    WRENCH_SWING|WrenchSwing
+    WRENCH_UNEQUIP|WrenchUnEquip
+    WRING_OUT_WET_CLOTHES|WringOutWetClothes
+    ZOMBIE_BITE|ZombieBite
+    ZOMBIE_CLAW_CHAINLINK_FENCE|ZombieClawChainlinkFence
+    ZOMBIE_CLAW_GARAGE_DOOR|ZombieClawGarageDoor
+    ZOMBIE_CLAW_METAL|ZombieClawMetal
+    ZOMBIE_CLAW_WOOD|ZombieClawWood
+    ZOMBIE_CRAWL_LUNGE_HIT|ZombieCrawlLungeHit
+    ZOMBIE_CRAWL_LUNGE_SWING|ZombieCrawlLungeSwing
+    ZOMBIE_FOOTSTEPS_COMBINED|ZombieFootstepsCombined
+    ZOMBIE_RIP_CLOTHING|ZombieRipClothing
+    ZOMBIE_SCRATCH|ZombieScratch
+    ZOMBIE_SURPRISED_PLAYER|ZombieSurprisedPlayer
+    ZOMBIE_THUMP_CHAINLINK_FENCE|ZombieThumpChainlinkFence
+    ZOMBIE_THUMP_CHAINLINK_FENCE_DAMAGE_COLLAPSE|ZombieThumpChainlinkFenceDamageCollapse
+    ZOMBIE_THUMP_CHAINLINK_FENCE_DAMAGE_HIGH|ZombieThumpChainlinkFenceDamageHigh
+    ZOMBIE_THUMP_CHAINLINK_FENCE_DAMAGE_LOW|ZombieThumpChainlinkFenceDamageLow
+    ZOMBIE_THUMP_GARAGE_DOOR|ZombieThumpGarageDoor
+    ZOMBIE_THUMP_GENERIC|ZombieThumpGeneric
+    ZOMBIE_THUMP_METAL|ZombieThumpMetal
+    ZOMBIE_THUMP_METAL_POLE_FENCE|ZombieThumpMetalPoleFence
+    ZOMBIE_THUMP_METAL_POLE_FENCE_DAMAGE_COLLAPSE|ZombieThumpMetalPoleFenceDamageCollapse
+    ZOMBIE_THUMP_METAL_POLE_FENCE_DAMAGE_HIGH|ZombieThumpMetalPoleFenceDamageHigh
+    ZOMBIE_THUMP_METAL_POLE_FENCE_DAMAGE_LOW|ZombieThumpMetalPoleFenceDamageLow
+    ZOMBIE_THUMP_VEHICLE|ZombieThumpVehicle
+    ZOMBIE_THUMP_VEHICLE_WINDOW|ZombieThumpVehicleWindow
+    ZOMBIE_THUMP_WINDOW|ZombieThumpWindow
+    ZOMBIE_THUMP_WINDOW_EXTRA|ZombieThumpWindowExtra
+    ZOMBIE_THUMP_WOOD|ZombieThumpWood
+    ZOMBIE_THUMP_WOOD_COLLAPSE|ZombieThumpWoodCollapse
+    ZOMBIE_TRIP|ZombieTrip
+    "#),
+    ("ContainerType", "CONTAINER_TYPE", "container_type", true, r#"
+BARBECUE|barbecue
+BARBECUE_PROPANE|barbecuepropane
+BIN|bin
+BRAZIER|brazier
+CAMPFIRE|campfire
+CARDBOARD_BOX|cardboardbox
+CASH_REGISTER|cashregister
+CLOTHING_DRYER|clothingdryer
+CLOTHING_DRYER_BASIC|clothingdryerbasic
+CLOTHING_RACK|clothingrack
+CLOTHING_WASHER|clothingwasher
+COFFEE_MAKER|coffeemaker
+COFFIN|coffin
+COMPOSTER|composter
+CORN|corn
+COUNTER|counter
+CRATE|crate
+CUPBOARD|cupboard
+DESK|desk
+DISHES_CABINET|dishescabinet
+DISHWASHER|dishwasher
+DISPLAY_CASE|displaycase
+DISPLAY_CASE_BUTCHER|displaycasebutcher
+DISPLAY_CASE_BAKERY|displaycasebakery
+DOG_HOUSE|doghouse
+DRESSER|dresser
+DUMPSTER|dumpster
+FILING_CABINET|filingcabinet
+FIREPLACE|fireplace
+FLOOR|floor
+FREEZER|freezer
+FRIDGE|fridge
+FRUIT_BUSH_A|fruitbusha
+FRUIT_BUSH_B|fruitbushb
+FRUIT_BUSH_C|fruitbushc
+FRUIT_BUSH_D|fruitbushd
+FRUIT_BUSH_E|fruitbushe
+GARAGE_STORAGE|garagestorage
+GROCER_STANDg|grocerstand
+GLOVE_BOX|GloveBox
+ICE_CREAM|icecream
+INVENTORY_MALE|inventoryfemale
+INVENTORY_FEMALE|inventorymale
+LOCKER|locker
+LOGS|logs
+MANNEQUIN|Mannequin
+MEDICINE|medicine
+METAL_SHELVES|metal_shelves
+MICROWAVE|microwave
+MILITARY_CRATE|militarycrate
+MILITARY_LOCKER|militarylocker
+NEWSPAPER_DISPATCH|newspaper_dispatch
+NEWSPAPER_HERALD|newspaper_herald
+NEWSPAPER_KNEWS|newspaper_knews
+NEWSPAPER_TIMES|newspaper_times
+OFFICE_DRAWERS|officedrawers
+OVERHEAD|overhead
+PLANK_STASH|plankstash
+POSTBOX|postbox
+RESTAURANT_DISPLAY|restaurantdisplay
+SEAT_FRONT_LEFT|SeatFrontLeft
+SEAT_FRONT_RIGHT|SeatFrontRight
+SEAT_MIDDLE_LEFT|SeatMiddleLeft
+SEAT_MIDDLE_RIGHT|SeatMiddleRight
+SEAT_REAR_LEFT|SeatRearLeft
+SEAT_REAR_RIGHT|SeatRearRight
+SHELTER|shelter
+SHELVES|shelves
+SHELVES_MAG|shelvesmag
+SIDETABLE|sidetable
+SMALL_BOX|smallbox
+SMALL_CRATE|smallcrate
+STONE_FURNACE|stonefurnace
+STOVE|stove
+SURVIVOR_CRATE|SurvivorCrate
+TENT|tent
+TOASTER|toaster
+TOOL_CABINET|toolcabinet
+TROUGH|trough
+TRUCK_BED|TruckBed
+TRUCK_BED_OPEN|TruckBedOpen
+VENDING_GT|vendingGt
+VENDING_SNACK|vendingsnack
+VENDING_POP|vendingpop
+WARDROVE|wardrobe
+WOOD_STOVE|woodstove
+"#),
+];
