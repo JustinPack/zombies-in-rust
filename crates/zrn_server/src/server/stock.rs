@@ -78,8 +78,23 @@ pub(super) struct LobbyTransfer {
     sent: usize,
     queued: usize,
     deadline: Option<u64>,
+    details_echo: Option<u8>,
 }
 impl LobbyTransfer {
+    // 42.22.2 sendNextRequest retains the received kind for ConnectionDetails.
+    // The client writes just the two enums, even for a multipart transfer.
+    pub(super) fn accept_details_reply(&mut self, frame: &[u8]) -> bool {
+        match frame.strip_prefix(REQUEST_DATA) {
+            // Bootstrap already queued dataset zero. Never requeue it on request.
+            Some(&[1, 0]) => true,
+            Some(&[kind, 0]) if self.details_echo == Some(kind) => {
+                self.details_echo = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.queued != 0 || self.deadline.is_some()
     }
@@ -91,6 +106,7 @@ impl LobbyTransfer {
     }
     pub(super) fn enqueue_file(&mut self, frames: &mut VecDeque<Vec<u8>>, id: u8, bytes: &[u8]) {
         self.id = id;
+        self.details_echo = None;
         self.sent = 0;
         self.deadline = None;
         if bytes.len() < PART_SIZE {
@@ -121,8 +137,13 @@ impl LobbyTransfer {
             return;
         }
         self.queued -= 1;
-        if self.queued == 0 && self.sent < self.image.len() {
-            self.deadline = Some(ms.saturating_add(60_000));
+        if self.queued == 0 {
+            if self.sent < self.image.len() {
+                self.deadline = Some(ms.saturating_add(60_000));
+            } else if self.id == 0 {
+                // Only the last window permits one echo of the actual outbound kind.
+                self.details_echo = Some(frame[3]);
+            }
         }
     }
     pub(super) fn acknowledge(&mut self, id: u8, frames: &mut VecDeque<Vec<u8>>, ms: u64) -> bool {
@@ -176,7 +197,10 @@ pub(super) fn utf(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
-pub fn command_name(frame: &[u8]) -> Option<String> {
+pub(super) const LOG_COMMAND: (&str, &str) = ("ISLogSystem", "writeLog");
+
+// Only routing metadata is shared. Each handler validates its own arguments.
+pub(super) fn command_route(frame: &[u8]) -> Option<(&str, &str)> {
     let [0x86, 0, 198, 0 | 0xff, rest @ ..] = frame else {
         return None;
     };
@@ -189,11 +213,7 @@ pub fn command_name(frame: &[u8]) -> Option<String> {
     {
         return None;
     }
-    Some(format!(
-        "{}.{}",
-        std::str::from_utf8(module).ok()?,
-        std::str::from_utf8(method).ok()?
-    ))
+    Some((std::str::from_utf8(module).ok()?, std::str::from_utf8(method).ok()?))
 }
 
 pub struct Login<'a> {

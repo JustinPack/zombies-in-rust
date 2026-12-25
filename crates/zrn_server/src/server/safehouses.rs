@@ -5,6 +5,7 @@
         use super::network_frame::{ConnectionPlayer,PacketKind};
         use crate::persistence::runtime::Snapshot;
 use super::stock::Position;
+use crate::world::{WALK_RADIUS, walk_bit};
 use crate::server::survival;
 use std::collections::{HashMap,HashSet};
 use std::{io,time::{SystemTime,UNIX_EPOCH}};
@@ -262,19 +263,20 @@ impl Book {
             [war.attacker,h.owner].iter().any(|id|self.war_groups.get(id)==Some(channel)))
     }
     // Coordinates are relative to the same authoritative tile as the
-    // five-by-five step window. Players already inside after a removal
+    // walking window. Players already inside after a removal
     // may leave. No new entry is permitted through an intermediate tile.
-    pub(super) fn excluded_tiles(&self,owner:OwnerId,here:Tile,disable_connected:bool)->u32 {
-        let mut mask=0u32;
+    pub(super) fn excluded_tiles(&self,owner:OwnerId,here:Tile,disable_connected:bool)->u128 {
+        let mut mask=0u128;
         for h in &self.claims.list {
             if h.member(owner) || self.war_access(h,owner)
                 || disable_connected && self.connected.keys().any(|&id|h.member(id))
-                || h.area.contains(here) || h.area.right<=here.0-2 || h.area.bottom<=here.1-2
-                || h.area.x>here.0+2 || h.area.y>here.1+2 {continue}
-            for dy in -2..=2 {
-                for dx in -2..=2 {
+                || h.area.contains(here) || h.area.right <= here.0 - WALK_RADIUS
+                || h.area.bottom <= here.1 - WALK_RADIUS || h.area.x > here.0 + WALK_RADIUS
+                || h.area.y > here.1 + WALK_RADIUS {continue}
+            for dy in -WALK_RADIUS..=WALK_RADIUS {
+                for dx in -WALK_RADIUS..=WALK_RADIUS {
                     if h.area.contains((here.0+dx,here.1+dy,here.2)) {
-                        mask|=1u32<<((dy+2)*5+dx+2);
+                        mask |= walk_bit(dx, dy);
                     }
                 }
             }

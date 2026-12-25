@@ -24,6 +24,27 @@ impl Peer {
         self.active()
     }
 
+    // Stock 42.22.2 AttackCollisionCheckPacket (173) also arrives on a miss.
+    // It contains no target. Never apply damage, grant XP, or create a weapon
+    // from a reported item ID or contact count.
+    pub(super) fn attack_collision_report(&mut self, mut body: &[u8]) -> bool {
+        if ConnectionPlayer::parse(self, &mut body).is_none() {
+            return false;
+        }
+        let Some((_weapon_id, rest)) = body.split_first_chunk::<4>() else {
+            return false;
+        };
+        let Some((hits, flags)) = rest.split_first_chunk::<4>() else {
+            return false;
+        };
+        // Only aim-at-floor and shove are defined. The hit list may be empty.
+        if i32::from_be_bytes(*hits) < 0 || !matches!(flags, [0, 0..=3]) {
+            return false;
+        }
+        self.attack_reports += 1;
+        true
+    }
+
     fn resolve_online(&self, online: i16) -> Option<Recipient> {
         let actor = self.player_at(0)?;
         (actor.online() == online).then_some(Recipient { link: self.link, actor })
@@ -69,11 +90,10 @@ impl ConnectionPlayer {
     }
 }
 
-const PACKET_COUNT: u16 = 303;
 fn packet_ordinal(body: &[u8]) -> Option<u16> {
     let [134, hi, lo, ..] = body else { return None };
     let id = u16::from_be_bytes([*hi, *lo]);
-    (id < PACKET_COUNT).then_some(id)
+    (usize::from(id) < super::packet_catalog::NAMES.len()).then_some(id)
 }
 // The native transport may offer the same borrowed slice several times.
 #[derive(Default)]
@@ -155,8 +175,6 @@ pub(super) enum PacketKind {
     WakeUpPlayer = 96,
     TimeSync = 100,
     SetMultiplier = 101,
-    StartPause = 103,
-    StopPause = 104,
     PlayerTimeout = 105,
     SyncClock = 106,
     ServerQuit = 108,
@@ -206,19 +224,14 @@ pub(super) enum PacketKind {
     AddItemInInventory = 220,
     FactionInvite = 245,
     FactionAccept = 246,
-    FactionRemoveMember = 247,
-    FactionChangeOwner = 248,
-    FactionChangeTag = 249,
     FactionChangeTitle = 250,
     FactionDisband = 251,
-    FactionCreate = 252,
     FactionSync = 253,
     FactionStats = 254,
     AddTicket = 255,
     ViewedTicket = 256,
     ViewTickets = 257,
     RemoveTicket = 258,
-    WarStateSync = 267,
     WarSync = 268,
     PlayerJoinChat = 270,
     PlayerLeaveChat = 271,
@@ -258,12 +271,6 @@ impl PacketKind {
         let mut out=Self::PlayerTimeout.start_packet();
         out.extend(online_id.to_be_bytes());
         out
-    }
-    pub(super) fn record_start_pause()->Vec<u8> {
-        Self::StartPause.start_packet()
-    }
-    pub(super) fn record_stop_pause()->Vec<u8> {
-        Self::StopPause.start_packet()
     }
     pub(super) fn record_server_quit()->Vec<u8> {
         Self::ServerQuit.start_packet()

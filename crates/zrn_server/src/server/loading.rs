@@ -3,7 +3,8 @@
 use super::*;
 use crate::application::Authorization;
 use crate::outbox::MovementStatus;
-use crate::player::MovementPolicy;
+use crate::player::{MovementPolicy, WALK_STEP_MS};
+use crate::world::{WALK_CHUNKS, WALK_RADIUS};
 use crate::session::PeerAddr;
 
 impl Record {
@@ -78,6 +79,12 @@ impl WorldHost<'_> {
                 return Ok(true);
             }
         }
+        if p.file == 0
+            && matches!(p.phase, Phase::Lobby | Phase::Loading)
+            && p.lobby_data.accept_details_reply(frame)
+        {
+            return Ok(true);
+        }
         if let Some((kind, id)) = stock::request(frame) {
             if kind == 4 && id <= p.file {
                 return Ok(p.lobby_data.acknowledge(id, &mut p.out, ms));
@@ -112,18 +119,24 @@ impl WorldHost<'_> {
             return Ok(false);
         }
         match frame {
-            [0x86, 0, 194] if p.extras & 1 == 0 => {
+            [0x86, 0, 194] => {
                 p.extras |= 1;
                 return Ok(true);
             } // no room overlays in this bake
-            [0x86, 1, 38] if p.extras & 2 == 0 => {
+            [0x86, 1, 38] => {
                 p.extras |= 2;
-                p.out.push_back(wave::radio_snapshot(assets, &self.clock));
+                // A repeated read request must not close a valid session or
+                // accumulate identical replies while the sender is blocked.
+                if !p.out.iter().any(|f| f.starts_with(&[0x86, 1, 38])) {
+                    p.notify(wave::radio_snapshot(assets, &self.clock));
+                }
                 return Ok(true);
             }
-            [0x86, 0, 218] if p.extras & 4 == 0 => {
+            [0x86, 0, 218] => {
                 p.extras |= 4;
-                p.out.push_back(assets.fishing_state());
+                if !p.out.iter().any(|f| f.starts_with(&[0x86, 0, 218])) {
+                    p.notify(assets.fishing_state());
+                }
                 return Ok(true);
             }
             [0x86, 0, 41, b @ ..] => {
@@ -219,33 +232,32 @@ impl WorldHost<'_> {
         };
         match frame {
             [0x86, 0, 209, 0, b @ ..] => return Ok(b.len() == 12),
-            [0x86, 0, 134, b @ ..] => return Ok(inventory::nearby_container(b, pos)),
+            [0x86, 0, 134, b @ ..] => return Ok(inventory::accept_container_request(b, pos)),
             &[0x86, 0, 6, 0, range, 0] if loading => {
                 if record.profile.as_ref().is_some_and(|profile| profile.body.is_empty()) {
                     let _ = record.load_network_character(&mut self.app, id, 0)?;
                 }
                 let target=p.respawn.map_or(pos,|choice|choice.place);
-                return self.enter(p,target,range)
+                return self.enter(p, target, range, ms)
             }
             _ => (),
         }
         let Phase::Active {
             admission,
             range,
-            moved_at,
+            movement_clock,
         } = &mut p.phase
         else {
             return Ok(false);
         };
         if matches!(frame, [0x86, 0, 13 | 14, ..]) {
-            let elapsed_ms = moved_at.map_or(u64::MAX, |t| ms.saturating_sub(t));
+            let elapsed_ms = ms.saturating_sub(*movement_clock);
             let sill = p.climb.and_then(|c| c.ready(&self.doors, &p.downloads, ms));
-            // A five-tile movement window touches at most two chunks per axis.
-            let mut received = [None; 4];
+            let mut received = [None; WALK_CHUNKS];
             let (x, y, _) = pos.tile();
             let mut n = 0;
-            for cx in (x - 2).div_euclid(8)..=(x + 2).div_euclid(8) {
-                for cy in (y - 2).div_euclid(8)..=(y + 2).div_euclid(8) {
+            for cx in (x - WALK_RADIUS).div_euclid(8)..=(x + WALK_RADIUS).div_euclid(8) {
+                for cy in (y - WALK_RADIUS).div_euclid(8)..=(y + WALK_RADIUS).div_euclid(8) {
                     if p.downloads.received_chunk((cx, cy)) {
                         received[n] = Some((cx, cy));
                         n += 1;
@@ -271,14 +283,32 @@ impl WorldHost<'_> {
                 p.climb = None;
             }
             p.motion = survival::Motion::accepted(&frame[3..], result.status);
-            if let MovementStatus::Moved { to, .. } = result.status {
+            if let MovementStatus::Blocked { authoritative } = result.status
+                && matches!(result.queued, crate::outbox::QueueDecision::Enqueued { replaced: false })
+                && p.queued_corrections < 8
+                && let Ok(report) = crate::network::decode_player_movement(&frame[3..])
+            {
+                let sample = report.prediction;
+                let dx = sample.x.floor() - authoritative.0 as f32;
+                let dy = sample.y.floor() - authoritative.1 as f32;
+                let dz = sample.z - authoritative.2 as f32;
+                eprintln!("Movement blocked: dx={dx} dy={dy} dz={dz} elapsed_ms={elapsed_ms}");
+            }
+            if let MovementStatus::Moved { from, to } = result.status {
                 let pos = standing(&self.app, to)?;
                 self.app
                     .checkpoint(admission)
                     .map_err(|e| io::Error::other(format!("move checkpoint: {e:?}")))?;
                 record.profile.as_mut().expect("active profile").position = pos;
                 p.moves += 1;
-                *moved_at = Some(ms);
+                // Preserve sub-step time across uneven packet intervals. Idle
+                // time must never fund a second full movement burst.
+                let steps = u64::from(from.0.abs_diff(to.0).max(from.1.abs_diff(to.1)));
+                if steps > 2 {
+                    p.long_moves += 1;
+                }
+                let carry = elapsed_ms.saturating_sub(steps * WALK_STEP_MS).min(WALK_STEP_MS - 1);
+                *movement_clock = ms.saturating_sub(carry);
                 let promoted = p.downloads.recenter(&self.map, pos, *range);
                 p.loaded_cells.recenter_cells(&self.map,pos.x,pos.y,*range);
                 p.loaded_cells.enqueue_cells(&mut p.out);
@@ -296,7 +326,7 @@ impl WorldHost<'_> {
             [0x86, 0, 216, b @ ..] => self.map.objects(&mut p.downloads, b),
             [0x86, 0, 198, ..] => {
                 frame.len() <= 2048
-                    && stock::command_name(frame).as_deref() == Some("ISLogSystem.writeLog")
+                    && stock::command_route(frame) == Some(stock::LOG_COMMAND)
             }
             [0x86, 0, 208] => true,
             // These notifications are not yet replicated. Never
@@ -308,26 +338,11 @@ impl WorldHost<'_> {
             }
             [0x86, 1, 41, 0, b @ ..] => b.len() == 20,
             [0x86, 1, 37, _, _, _, _, 0..=1, 0..=1] => true,
-            [0x86, 0, 87, b @ ..] if (18..=512).contains(&b.len()) => {
-                let coord = |i: usize| f32::from_be_bytes(b[i..i + 4].try_into().unwrap());
-                let near = (coord(8) - pos.z).abs() < 1.0
-                    && (coord(0) - f32::from(pos.x)).abs() < 2.
-                    && (coord(4) - f32::from(pos.y)).abs() < 2.;
-                if near && pos.z.fract() == 0.0 {
-                    climb::Climb::begin(p, &self.doors, b, pos, ms);
-                    if p.climb.is_some() {
-                        p.cancel_action(true);
-                    }
-                } else {
-                    p.climb = None;
-                }
-                near
-            }
             _ => false,
         })
     }
 
-    fn enter(&mut self, p: &mut Peer, pos: Position, range: u8) -> io::Result<bool> {
+    fn enter(&mut self, p: &mut Peer, pos: Position, range: u8, ms: u64) -> io::Result<bool> {
         let Some(ready) = self.map.readiness(pos.x, pos.y, range) else {
             return Ok(false);
         };
@@ -387,7 +402,7 @@ impl WorldHost<'_> {
         p.phase = Phase::Active {
             admission: entry.admission,
             range,
-            moved_at: None,
+            movement_clock: ms,
         };
         p.loaded_cells=terrain::ClientCells::entry(pos.x,pos.y,range,ready);
         p.loaded_cells.enqueue_cells(&mut p.out);

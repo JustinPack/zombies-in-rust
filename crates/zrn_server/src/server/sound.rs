@@ -41,7 +41,7 @@ impl Event {
                 }
                 b = tail;
                 sound_name(&mut b)?;
-                if !matches!((kind, b), (177, [0..=3]) | (184, [])) {
+                if !(kind == 177 && play_sound_flags(b) || kind == 184 && b.is_empty()) {
                     return None;
                 }
             }
@@ -181,6 +181,70 @@ fn valid_sound_name(name: &str) -> bool {
 
 fn sound_name(b: &mut &[u8]) -> Option<()> {
     valid_sound_name(std::str::from_utf8(stock::text(b, 256)?).ok()?).then_some(())
+}
+
+// Stock 42.22.2 appends material enums when bits 2 and 3 are set.
+// The first two bits select playback behavior, not additional fields.
+fn play_sound_flags(mut b: &[u8]) -> bool {
+    let Some((&flags, rest)) = b.split_first() else { return false };
+    if flags & !0x0f != 0 { return false; }
+    b = rest;
+    for (bit, count) in [(4, 27), (8, 17)] {
+        if flags & bit != 0 {
+            let Some((&material, rest)) = b.split_first() else { return false };
+            if material >= count { return false; }
+            b = rest;
+        }
+    }
+    b.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn play_sound_material_flags_match_stock_layout() {
+        for flags in 0..16 {
+            let mut body = vec![flags];
+            if flags & 4 != 0 { body.push(26); }
+            if flags & 8 != 0 { body.push(16); }
+            assert!(play_sound_flags(&body));
+            for len in 0..body.len() { assert!(!play_sound_flags(&body[..len])); }
+            body.push(0);
+            assert!(!play_sound_flags(&body));
+        }
+        for body in [&[4, 27][..], &[8, 17], &[16], &[255], &[12, 0]] {
+            assert!(!play_sound_flags(body));
+        }
+    }
+
+    #[test]
+    fn material_sound_still_requires_the_senders_online_id() {
+        let actor = Identity { owner: OwnerId(1), slot: 3 };
+        let pos = Position { x: 100, y: 200, z: 0.0 };
+        let mut body = vec![2, 0, 12]; // MovingObject.PLAYER + global online ID
+        stock::utf(&mut body, b"MeleeHit");
+        body.extend([12, 26, 16]);
+        assert!(Event::decode(actor, pos, 177, &body).is_some());
+        body[2] = 0; // local slot is not the global online ID for this peer
+        assert!(Event::decode(actor, pos, 177, &body).is_none());
+    }
+
+    #[test]
+    fn positional_sound_codec_requires_a_complete_finite_location() {
+        let cue = WorldCue::positional("DoorOpen", (100, 200, 0)).unwrap();
+        let frame = cue.encode_cue();
+        assert!(WorldCue::read_cue(&frame[3..]).is_some());
+        for len in 0..frame.len() - 3 {
+            assert!(WorldCue::read_cue(&frame[3..3 + len]).is_none());
+        }
+        let mut extra = frame[3..].to_vec();
+        extra.push(0);
+        assert!(WorldCue::read_cue(&extra).is_none());
+        assert!(WorldCue::positional("DoorOpen", (100, 200, 32)).is_none());
+        assert!(WorldCue::positional("../DoorOpen", (100, 200, 0)).is_none());
+    }
 }
 
 impl Host<'_> {

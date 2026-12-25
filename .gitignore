@@ -2,3 +2,19 @@ target/
 logs/
 *.bak
 *.bak509
+# Machine-local data, credentials, private references and build artifacts
+/runtime/
+/baseline/
+/offline/
+/reference/
+/logs/
+/launcher/current.txt
+/launcher/launch.lock
+__pycache__/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.pdb
+*.exe
+stock-*.data

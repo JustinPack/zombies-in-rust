@@ -28,7 +28,7 @@ pub(super) use storage::{Care, Consolidation, Handcraft, Meals, Reading, Storage
 pub(super) mod trade;
 mod transfer;
 mod wire;
-pub(super) use wire::nearby_container;
+pub(super) use wire::accept_container_request;
 use wire::{Address, TransactionState, player};
 pub(super) use transfer::Transactions;
 use transfer::{Batch, Stamp};

@@ -507,7 +507,6 @@ impl Host<'_> {
                 }
                 return Some(true);
             }
-            [134, 0, 17, ..] => return Some(false),
             [134, 0, 121 | 122, tx, 0, 0, 0]
                 if peer
                     .wardrobe

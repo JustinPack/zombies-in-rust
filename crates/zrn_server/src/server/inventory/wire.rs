@@ -216,21 +216,85 @@ pub(super) fn overlay_target(mut input: &[u8]) -> Option<[u8; 14]> {
     Some(furniture(tile, slot, 0))
 }
 
-pub(in crate::server) fn nearby_container(mut input: &[u8], pos: Position) -> bool {
+// A valid request can become stale while movement and container packets are
+// in flight. None means no exploration is authorized, not a protocol failure.
+pub(super) fn container_request(mut input: &[u8], pos: Position) -> Result<Option<Address<'_>>, &'static str> {
     if !matches!(short(&mut input), Some(0 | -1)) {
-        return false;
+        return Err("invalid player slot");
     }
-    let Some(address) = Address::read(&mut input) else { return false };
+    let address = Address::read(&mut input).ok_or("invalid container address")?;
+    if !input.is_empty() {
+        return Err("trailing container data");
+    }
     let ((x,y,z), reach) = match address {
         Address::Furniture(tile, _, _) => (tile, 4),
         Address::Corpse(tile, k) if (0..=127).contains(&k) => (tile, 1),
         Address::GroundItem(tile, root) if root > 0 => (tile, 1),
         Address::Vehicle(tile, id, slot) if id >= 0 && slot >= 0 => (tile, 5),
         Address::VehicleBag(tile, id, slot, root) if id >= 0 && slot >= 0 && root > 0 => (tile, 5),
-        _ => return false,
+        // IsoObject has containerIndex=-1 in the stock client. It must not
+        // alias compartment zero and roll loot in a different container.
+        // Other decoded addresses have no procedural site in this host.
+        _ => return Ok(None),
     };
-    input.is_empty()
-        && i32::from(z) == pos.tile().2
+    Ok((i32::from(z) == pos.tile().2
         && x.abs_diff(pos.x.into()) <= reach
-        && y.abs_diff(pos.y.into()) <= reach
+        && y.abs_diff(pos.y.into()) <= reach).then_some(address))
+}
+
+pub(in crate::server) fn accept_container_request(input: &[u8], pos: Position) -> bool {
+    match container_request(input, pos) {
+        Ok(_) => true,
+        Err(reason) => {
+            eprintln!("Refused RequestItemsForContainer: {reason}");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pos() -> Position { Position { x: 100, y: 200, z: 0.0 } }
+
+    #[test]
+    fn stock_seventeen_byte_requests_do_not_disconnect() {
+        // Header 86 00 86 + ConnectionPlayer(short) + ContainerID(12 bytes).
+        let corpse = [0, 0, 1, 0, 0, 0, 100, 0, 0, 0, 200, 0, 0, 2];
+        let object = [0, 0, 3, 0, 0, 0, 100, 0, 0, 0, 200, 0, 0, 2];
+        assert_eq!(container_request(&corpse, pos()), Ok(Some(Address::Corpse((100, 200, 0), 2))));
+        assert_eq!(container_request(&object, pos()), Ok(None));
+        assert!(accept_container_request(&object, pos()));
+        // A request arriving after the player moves cannot explore or kick.
+        let moved = Position { x: 102, ..pos() };
+        assert_eq!(container_request(&corpse, moved), Ok(None));
+        assert!(accept_container_request(&corpse, moved));
+    }
+
+    #[test]
+    fn exploration_requires_reach_and_preserves_compartment() {
+        let mut body = vec![0, 0];
+        body.extend(furniture((104, 200, 0), 3, 1));
+        assert_eq!(container_request(&body, pos()), Ok(Some(Address::Furniture((104, 200, 0), 3, 1))));
+        assert_eq!(container_request(&body, Position { x: 99, ..pos() }), Ok(None));
+        assert_eq!(container_request(&body, Position { z: 1.0, ..pos() }), Ok(None));
+    }
+
+    #[test]
+    fn malformed_requests_are_rejected() {
+        let body = [0, 0, 1, 0, 0, 0, 100, 0, 0, 0, 200, 0, 0, 2];
+        for len in 0..body.len() {
+            assert!(container_request(&body[..len], pos()).is_err());
+        }
+        let mut bad = body.to_vec();
+        bad.push(0);
+        assert_eq!(container_request(&bad, pos()), Err("trailing container data"));
+        bad = body.to_vec();
+        bad[1] = 1;
+        assert_eq!(container_request(&bad, pos()), Err("invalid player slot"));
+        bad = body.to_vec();
+        bad[2] = 255;
+        assert_eq!(container_request(&bad, pos()), Err("invalid container address"));
+    }
 }

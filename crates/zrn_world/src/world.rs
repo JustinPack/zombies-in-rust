@@ -369,6 +369,16 @@ impl fmt::Display for MaskImportError {
 
 type Tile = (i32, i32, i32);
 
+/// One 600 ms stock update can cover five steps at the host's 120 ms pace.
+/// The 11 by 11 window fits in 121 bits and intersects at most 3 by 3 chunks.
+pub const WALK_RADIUS: i32 = 5;
+pub const WALK_CHUNKS: usize = 9;
+
+pub fn walk_bit(dx: i32, dy: i32) -> u128 {
+    debug_assert!(dx.unsigned_abs() <= WALK_RADIUS as u32 && dy.unsigned_abs() <= WALK_RADIUS as u32);
+    1u128 << ((dy + WALK_RADIUS) * (2 * WALK_RADIUS + 1) + dx + WALK_RADIUS)
+}
+
 /// The world's identity authority: entity storage plus the binding tables that
 /// map network/save identifiers to live handles.
 pub struct World {
@@ -683,47 +693,63 @@ impl World {
             })
     }
 
-    /// The stock walking window spans at most two legs. A (2,1) report
-    /// can take the diagonal first or last. All other intermediate edges,
-    /// including one-way gates, must exist before the single commit.
+    /// Trace a bounded line through the reported tiles. At exact half-tile
+    /// ties try both roundings, including both orders of the old (2, 1) step.
+    /// No intermediate position is published or committed.
     pub fn step_window(
         &mut self,
         handle: EntityHandle,
         dx: i32,
         dy: i32,
         sample: [f32; 3],
-        received: &[Option<(i32, i32)>; 4],
-        excluded: u32,
+        received: &[Option<(i32, i32)>; WALK_CHUNKS],
+        excluded: u128,
     ) -> Option<EntityRecord> {
-        if dx.unsigned_abs().max(dy.unsigned_abs()) > 2 {
+        let count = dx.unsigned_abs().max(dy.unsigned_abs());
+        if count == 0 || count > WALK_RADIUS as u32 {
             return None;
         }
+        let steps = count as i32;
         let at = self.entities.get(handle)?.tile;
-        let first = (dx.signum(), dy.signum());
-        let second = (dx - first.0, dy - first.1);
-        let route = |a, b| {
-            let mid = self.checked_leg(at, a)?;
-            let end = self.checked_leg(mid, b)?;
-            let path = [at, mid, end];
-            if excluded!=0 && path[1..].iter().any(|&(x,y,_)| {
-                let bit=(y-at.1+2)*5+(x-at.0+2);
-                excluded & (1u32<<bit)!=0
-            }) {return None}
-            // Require the actual completed columns at both ends of a flight,
-            // including a two-leg report which skips the first tread. Flat
-            // ground reports retain the original streaming policy.
-            if path.iter().any(|&p| p.2 != 0 || self.on_stairs(p))
-                && path
-                    .iter()
-                    .any(|&(x, y, _)| !received.contains(&Some((x.div_euclid(8), y.div_euclid(8)))))
-            {
+        let delivered = |(x, y, _): Tile| {
+            received.contains(&Some((x.div_euclid(8), y.div_euclid(8))))
+        };
+        let route = |bias: i32| {
+            let mut current = at;
+            let mut previous = (0, 0);
+            let mut all_delivered = delivered(at);
+            let mut on_stairs = self.on_stairs(at);
+            let mut elevated = at.2 != 0 || on_stairs;
+            for n in 1..=steps {
+                let offset = |d: i32| d.signum() * ((n * d.abs() + bias) / steps);
+                let (x, y) = (offset(dx), offset(dy));
+                if excluded & walk_bit(x, y) != 0 {
+                    return None;
+                }
+                let leg = (x - previous.0, y - previous.1);
+                previous = (x, y);
+                // checked_leg requires both cardinal paths for every diagonal.
+                current = self.checked_leg(current, leg)?;
+                all_delivered &= delivered(current);
+                on_stairs |= self.on_stairs(current);
+                elevated |= current.2 != 0 || on_stairs;
+                // A longer report must not bypass intermediate stair heights.
+                if steps > 2 && (current.2 != at.2 || on_stairs) {
+                    return None;
+                }
+            }
+            if (steps > 2 || elevated) && !all_delivered {
                 return None;
             }
-            Some(end)
+            self.matches_height(current, sample).then_some(current)
         };
-        let target = route(first, second)
-            .filter(|&t| self.matches_height(t, sample))
-            .or_else(|| route(second, first).filter(|&t| self.matches_height(t, sample)))?;
+        let target = route(steps / 2).or_else(|| {
+            if steps % 2 == 0 && dx != 0 && dy != 0 && dx.abs() != dy.abs() {
+                route(steps / 2 - 1)
+            } else {
+                None
+            }
+        })?;
         Some(self.commit_step(handle, target))
     }
 

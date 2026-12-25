@@ -20,10 +20,6 @@ pub(super) struct Logins {
     pub(super) verifiers: Arc<tokio::sync::Semaphore>,
     pub(super) capacity: usize,
 }
-pub(crate) fn free_login_slot(occupied: u64, capacity: usize) -> Option<u8> {
-    let slot = occupied.trailing_ones() as u8;
-    (usize::from(slot) < capacity && slot < 64).then_some(slot)
-}
 impl Logins {
     pub(super) fn new(records: &HashMap<OwnerId, Record>, capacity: usize) -> Self {
         Self {

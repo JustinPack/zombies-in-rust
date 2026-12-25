@@ -281,15 +281,18 @@ impl Host<'_> {
         input: &[u8],
         pos: Position,
     ) -> io::Result<bool> {
-        if !nearby_container(input, pos) {
-            return Ok(false);
-        }
-        let key = match Address::read(&mut &input[2..]) {
-            Some(Address::Furniture(..)) => {
-                let wire: &[u8; 14] = input[2..].try_into().map_err(|_| invalid())?;
-                self.world.storage.lookup(wire)
+        let address = match wire::container_request(input, pos) {
+            Ok(Some(address)) => address,
+            Ok(None) => return Ok(true),
+            Err(reason) => {
+                eprintln!("Refused RequestItemsForContainer: {reason}");
+                return Ok(false);
             }
-            Some(Address::Corpse(tile, slot)) => self.world.storage.lookup_corpse(tile, slot),
+        };
+        let key = match address {
+            Address::Furniture(tile, object, compartment) =>
+                self.world.storage.lookup(&wire::furniture(tile, object, compartment)),
+            Address::Corpse(tile, slot) => self.world.storage.lookup_corpse(tile, slot),
             _ => return Ok(true),
         };
         let Some(key) = key else {

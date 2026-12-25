@@ -1589,6 +1589,67 @@ fn records(body: &[u8], width: usize) -> Option<std::slice::ChunksExact<'_, u8>>
     let count = word(count) as usize;
     (count <= BATCH && rest.len() == count * width).then(|| rest.chunks_exact(width))
 }
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    fn request(id: u32, x: i32, y: i32, crc: u64) -> Vec<u8> {
+        let mut b = id.to_be_bytes().to_vec();
+        b.extend(x.to_be_bytes());
+        b.extend(y.to_be_bytes());
+        b.extend(crc.to_be_bytes());
+        b
+    }
+    fn batch(rows: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = (rows.len() as u32).to_be_bytes().to_vec();
+        for row in rows { b.extend(row); }
+        b
+    }
+    fn downloads() -> Downloads {
+        let mut d = Downloads::default();
+        d.loading(super::super::Position { x: 100, y: 200, z: 0.0 });
+        d
+    }
+
+    #[test]
+    fn conflicting_chunk_ids_do_not_partially_enqueue() {
+        let mut d = downloads();
+        let first = request(7, 12, 25, 0);
+        assert_eq!(d.request(&batch(&[first.clone(), first.clone()])), Some(vec![]));
+        assert_eq!(d.queue.len(), 1);
+        assert_eq!(d.ids.len(), 1);
+        let conflict = batch(&[request(8, 12, 26, 0), request(7, 13, 25, 0)]);
+        assert!(d.request(&conflict).is_none());
+        assert_eq!(d.queue.iter().copied().collect::<Vec<_>>(), [7]);
+        assert!(!d.ids.contains_key(&8));
+    }
+
+    #[test]
+    fn malformed_chunk_batches_and_crc_high_bits_are_rejected() {
+        let mut d = downloads();
+        let valid = batch(&[request(7, 12, 25, 0)]);
+        for n in 0..valid.len() { assert!(d.request(&valid[..n]).is_none()); }
+        assert!(d.queue.is_empty());
+        assert!(d.request(&batch(&[request(7, 12, 25, 1 << 32)])).is_none());
+        assert!(d.request(&u32::MAX.to_be_bytes()).is_none());
+        let mut trailing = valid;
+        trailing.push(0);
+        assert!(d.request(&trailing).is_none());
+        assert!(d.ids.is_empty());
+    }
+
+    #[test]
+    fn malformed_cancel_leaves_the_original_queue_intact() {
+        let mut d = downloads();
+        d.request(&batch(&[request(7, 12, 25, 0)])).unwrap();
+        assert!(d.cancel(&[0, 0, 0, 2, 0, 0, 0, 7]).is_none());
+        assert_eq!(d.queue.front(), Some(&7));
+        d.cancel(&[0, 0, 0, 1, 0, 0, 0, 7]).unwrap();
+        assert!(d.queue.is_empty());
+        assert!(d.ids.is_empty());
+    }
+}
 impl Downloads {
     fn unpack_requests(&self, body: &[u8]) -> Option<Vec<(u32, Request)>> {
         let view = self.view?;

@@ -33,6 +33,9 @@ mod lights;
 mod loading;
 mod lua;
 mod population;
+mod packet_catalog;
+#[cfg(test)]
+mod packet_tests;
 mod power;
 mod residency;
 mod settings;
@@ -238,7 +241,7 @@ enum Phase {
     Active {
         admission: Admission,
         range: u8,
-        moved_at: Option<u64>,
+        movement_clock: u64,
     },
     Closing(u64),
 }
@@ -302,6 +305,9 @@ struct Peer {
     moves: u64,
     motion: Option<survival::Motion>,
     queued_corrections: u64,
+    stale_states: u64,
+    attack_reports: u64,
+    long_moves: u64,
     refused: bool,
     overflow: bool,
 }
@@ -367,6 +373,9 @@ impl Peer {
             moves: 0,
             motion: None,
             queued_corrections: 0,
+            stale_states: 0,
+            attack_reports: 0,
+            long_moves: 0,
             refused: false,
             overflow: false,
         }
@@ -389,6 +398,30 @@ impl Peer {
             self.out.push_back(frame);
         }
     }
+    fn log_refused_frame(&self, phase: Phase, frame: &[u8]) {
+        let name = match phase {
+            Phase::Lobby => "Lobby",
+            Phase::Loading => "Loading",
+            Phase::Active { .. } => "Active",
+            _ => return,
+        };
+        // Log packet IDs and the two RequestData enums only. Never dump payloads.
+        let header_len = match frame {
+            [0x86, 0, 43, ..] => 5,
+            [0x86, ..] => 3,
+            _ => 0,
+        };
+        let packet = frame.get(1..3)
+            .filter(|_| frame.first() == Some(&0x86))
+            .and_then(|id| packet_catalog::NAMES.get(usize::from(u16::from_be_bytes([id[0], id[1]]))))
+            .copied().unwrap_or("Unknown");
+        eprintln!(
+            "Refused frame: packet={packet} phase={name} file={} checked={} done={} queued={} overflow={} len={} header={:02x?}",
+            self.file, self.checked, self.done, self.out.len(), self.overflow,
+            frame.len(), &frame[..frame.len().min(header_len)]
+        );
+    }
+
     fn refuse(&mut self, ms: u64) {
         self.refused = true;
         self.cancel_transfer(false);
@@ -960,13 +993,47 @@ impl Host<'_> {
                 _=>(),
             }
         }
+        if let [134, 0, 173, body @ ..] = frame {
+            return Ok(self.live[i].attack_collision_report(body));
+        }
         if let [134, 0, kind @ (46 | 47 | 51), b @ ..] = frame {
             return Ok(self.zombie_packet(i, *kind, b, ms));
         }
-        if let [134, 0, 87, b @ ..] = frame
-            && b.len() <= 512
-            && self.exercise_state(i, b)
-        {
+        if let [134, 0, 87, body @ ..] = frame {
+            let Some((id, pos, _)) = before else {
+                return Ok(false);
+            };
+            match climb::state_near(body, id.online(), pos) {
+                None => {
+                    eprintln!("Refused StatePacket: invalid envelope or player binding");
+                    return Ok(false);
+                }
+                Some(false) => {
+                    // A delayed state cannot move the player, wake them, or start a climb.
+                    let peer = &mut self.live[i];
+                    peer.climb = None;
+                    if peer.stale_states == 0 {
+                        eprintln!("Ignored StatePacket outside the accepted position range");
+                    }
+                    peer.stale_states += 1;
+                    return Ok(true);
+                }
+                Some(true) => (),
+            }
+            if self.exercise_state(i, body) {
+                return Ok(true);
+            }
+            if let Some(result) = self.rest_request(i, frame, ms)? {
+                return Ok(result);
+            }
+            let peer = &mut self.live[i];
+            if peer.out.len() > MAX_NOTIFICATIONS {
+                return Ok(false);
+            }
+            climb::Climb::begin(peer, &self.world.doors, body, pos, ms);
+            if peer.climb.is_some() {
+                peer.cancel_action(true);
+            }
             return Ok(true);
         }
         if before.is_some()
@@ -976,7 +1043,9 @@ impl Host<'_> {
             self.live[i].cancel_cargo_door(true);
             return Ok(true);
         }
-        if matches!(frame,
+        // Ordinary client log notifications must not interrupt an ongoing workout.
+        let client_command = stock::command_route(frame);
+        if client_command != Some(stock::LOG_COMMAND) && matches!(frame,
             [134, 0, 17 | 19 | 68 | 78 | 79 | 81..=83 | 120 | 140 | 141 | 143 | 149 | 197 | 198 | 210 | 214, ..]
             | [134, 0, 122 | 123, _, 1, ..] | [134, 1, 5..=10 | 39, ..])
         {
@@ -1118,7 +1187,8 @@ impl Host<'_> {
         if let [0x86, 1, kind @ 5..=10, b @ ..] = frame {
             return self.trade_packet(i, *kind, b, ms);
         }
-        if frame.starts_with(&[0x86, 0, 198]) && frame.len() <= 256 {
+        // Packet 198 is shared. Short login logs must reach the active-player handler.
+        if client_command == Some(("stove", "setOvenParamsAndToggle")) && frame.len() <= 256 {
             return self.stove(i, frame);
         }
         if frame.starts_with(&[0x86, 0, 214]) {
@@ -1238,14 +1308,17 @@ impl Protocol for Host<'_> {
                 self.unload();
             }
             println!(
-                "Session closed: refused={} checksum={} files={} chunks_queued={} entries={} moves_committed={} corrections_queued={}",
+                "Session closed: refused={} checksum={} files={} chunks_queued={} entries={} moves_committed={} corrections_queued={} stale_states={} attack_reports={} long_moves={}",
                 p.refused,
                 p.checked,
                 p.file,
                 p.downloads.completed,
                 p.entries,
                 p.moves,
-                p.queued_corrections
+                p.queued_corrections,
+                p.stale_states,
+                p.attack_reports,
+                p.long_moves
             );
         }
     }
@@ -1272,6 +1345,13 @@ impl Protocol for Host<'_> {
                     result?
                 };
                 if !accepted {
+                    self.live[i].log_refused_frame(phase, frame);
+                    if matches!(phase, Phase::Active { .. })
+                        && let Some((module, method)) = stock::command_route(frame)
+                        && self.world.pack.assets.settings.command_log.log_command(module, method)
+                    {
+                        eprintln!("Refused client command: {module}.{method}");
+                    }
                     self.release(i);
                     self.live[i].refuse(ms);
                     self.forget_loader(link,ms);

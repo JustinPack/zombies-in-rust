@@ -1,6 +1,6 @@
 //! Player-side application of one movement report. The public offline API
 //! retains its strict one-cardinal contract. The internal stock host also
-//! permits a paced two-leg walking window, checking every crossing before
+//! permits a paced walking window, checking every crossing before
 //! a single commit. It never applies prediction flags or animation state.
 //!
 //! The decoder (`src/network.rs`) stays pure; this module is the handler
@@ -70,7 +70,9 @@
 
 use crate::network::{DecodeError, PlayerMovementBody, PredictionKind, decode_player_movement};
 use crate::session::{SessionId, SessionServer};
-use crate::world::{Direction, EntityHandle, EntityKind, StepError, World};
+use crate::world::{Direction, EntityHandle, EntityKind, StepError, WALK_CHUNKS, WALK_RADIUS, World, walk_bit};
+
+pub const WALK_STEP_MS: u64 = 120;
 
 #[derive(Clone, Copy)]
 pub enum MovementPolicy {
@@ -78,8 +80,8 @@ pub enum MovementPolicy {
     Stock {
         elapsed_ms: u64,
         sill: Option<SillStep>,
-        received: [Option<(i32, i32)>; 4],
-        excluded: u32,
+        received: [Option<(i32, i32)>; WALK_CHUNKS],
+        excluded: u128,
     },
 }
 
@@ -350,19 +352,20 @@ fn apply_report(
         // The stock report is a position sample, not an instruction to
         // climb, teleport or set animation state. Bound floats before casts.
         let sample = [p.x, p.y, p.z];
+        let limit = f64::from(WALK_RADIUS) + 0.5;
         if (f64::from(p.z) - f64::from(from.2)).abs() > 2.0
-            || (f64::from(p.x) - f64::from(from.0) - 0.5).abs() > 2.5
-            || (f64::from(p.y) - f64::from(from.1) - 0.5).abs() > 2.5
+            || (f64::from(p.x) - f64::from(from.0) - 0.5).abs() > limit
+            || (f64::from(p.y) - f64::from(from.1) - 0.5).abs() > limit
         {
             return blocked(world, entity, sid, from, policy);
         }
         let dx = i64::from(to_tile("x", p.x)?) - i64::from(from.0);
         let dy = i64::from(to_tile("y", p.y)?) - i64::from(from.1);
         let distance = dx.unsigned_abs().max(dy.unsigned_abs());
-        if distance > 2 || (distance == 0 && !world.matches_height(from, sample)) {
+        if distance > WALK_RADIUS as u64 || (distance == 0 && !world.matches_height(from, sample)) {
             return blocked(world, entity, sid, from, policy);
         }
-        if distance == 0 || elapsed_ms < 120 * distance {
+        if distance == 0 || elapsed_ms < WALK_STEP_MS * distance {
             return Ok(MovementOutcome::NoOp { tile: from });
         }
         let step = match sill {
@@ -375,7 +378,7 @@ fn apply_report(
                             i64::from(s.to.1) - i64::from(from.1),
                         ) =>
             {
-                if excluded & (1u32 << ((dy+2)*5+dx+2)) != 0 {None}
+                if excluded & walk_bit(dx as i32, dy as i32) != 0 {None}
                 else {world.step_sill(entity, s.from, s.to, s.z)}
             }
             _ => world.step_window(entity, dx as i32, dy as i32, sample, &received, excluded),

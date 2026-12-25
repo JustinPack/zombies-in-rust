@@ -505,3 +505,63 @@ impl TickStats {
         self.since = Instant::now();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Host { left: Vec<Connection> }
+    impl Protocol for Host {
+        fn joined(&mut self, _: Connection) {}
+        fn left(&mut self, link: Connection) { self.left.push(link); }
+        fn frame(&mut self, _: Connection, _: &[u8], _: u64) -> io::Result<()> { Ok(()) }
+        fn advance(&mut self, _: u64) -> io::Result<()> { Ok(()) }
+        fn flush(&mut self, _: Connection, _: u64,
+                 _: &mut dyn FnMut(Lane, &[u8]) -> NativeSend) -> bool { true }
+    }
+    fn link(port: u16, generation: u64) -> Connection {
+        Connection { addr: (Ipv4Addr::LOCALHOST, port).into(), generation }
+    }
+
+    #[test]
+    fn replacement_is_not_expired_before_its_transition() {
+        let old = link(12345, 1);
+        let other = link(12346, 2);
+        let mut owner = Owner { live: vec![Lease { link: old, expires: 100 },
+                                          Lease { link: other, expires: 100 }], last: 2 };
+        let mut host = Host::default();
+        let mut closed = Vec::new();
+        owner.expire(&mut host, 100, Some(old.addr), |addr| closed.push(addr));
+        assert_eq!(host.left, [other]);
+        assert_eq!(closed, [other.addr]);
+        assert_eq!(owner.live[0].link, old);
+        assert!(owner.retire(&mut host, old.addr));
+        assert!(!owner.retire(&mut host, old.addr));
+        assert_eq!(host.left, [other, old]);
+    }
+
+    #[test]
+    fn backpressure_does_not_retire_a_live_connection() {
+        let first = link(12345, 1);
+        let second = link(12346, 2);
+        let mut owner = Owner { live: vec![Lease { link: first, expires: 100 },
+                                          Lease { link: second, expires: 100 }], last: 2 };
+        let mut host = Host::default();
+        owner.reconcile(&mut host, |addr| if addr == first.addr {
+            QueueDispatchResult::Deferred
+        } else { QueueDispatchResult::MissingSession });
+        assert_eq!(host.left, [second]);
+        assert_eq!(owner.live.len(), 1);
+        assert_eq!(owner.live[0].link, first);
+    }
+
+    #[test]
+    fn only_pre_receive_transient_errors_are_ignored() {
+        for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::Interrupted] {
+            assert!(received_event(Err(io::Error::from(kind)), false).unwrap().is_none());
+            assert!(received_event(Err(io::Error::from(kind)), true).is_err());
+        }
+        assert!(received_event(Err(io::Error::from(io::ErrorKind::PermissionDenied)), false).is_err());
+    }
+}

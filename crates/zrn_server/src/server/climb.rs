@@ -42,6 +42,36 @@ impl<'a> Input<'a> {
         Some(a)
     }
 }
+// StatePacket is an animation observation. Its position can lag behind a
+// movement correction. Check the common envelope before any pose changes.
+// Only the individual action parsers may interpret the table or events.
+pub(super) fn state_near(frame: &[u8], who: i16, pos: Position) -> Option<bool> {
+    if frame.len() > 512 {
+        return None;
+    }
+    let mut b = Input(frame);
+    let x = f32::from_be_bytes(b.read()?);
+    let y = f32::from_be_bytes(b.read()?);
+    let z = f32::from_be_bytes(b.read()?);
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return None;
+    }
+    b.player(who)?;
+    if b.text()?.is_empty() || b.byte()? > 1 {
+        return None;
+    }
+    // At minimum, two collection counts and the final Enter/Execute/Exit ordinal.
+    let (data, stage) = b.0.split_last_chunk::<4>()?;
+    if data.len() < 8 || !(0..=2).contains(&i32::from_be_bytes(*stage)) {
+        return None;
+    }
+    Some(
+        (z - pos.z).abs() < 1.0
+            && (x - f32::from(pos.x)).abs() < 2.0
+            && (y - f32::from(pos.y)).abs() < 2.0,
+    )
+}
+
 // The stock sit-on-ground state carries local animation timing and nearby
 // fire hints. Neither may grant warmth, affect elapsed time or be relayed.
 pub(super) fn ground(frame: &[u8], who: i16, pos: Position) -> Option<bool> {
