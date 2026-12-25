@@ -107,7 +107,7 @@ fn parse_serving(tx: u8, online: i16, mut b: &[u8]) -> Option<Serving> {
 }
 // The private key list is updated while enqueueing a delta. A key is not
 // evidence of delivery until the corresponding frame leaves the peer queue.
-pub(super) fn delivered(p: &Peer) -> bool {
+pub(crate) fn delivered(p: &Peer) -> bool {
     !p.out.iter().any(|frame| {
         matches!(
             frame.as_slice(),

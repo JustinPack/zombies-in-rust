@@ -4,7 +4,7 @@
         use super::factions::{account,read_member,put_member,text,bit};
         use super::network_frame::{ConnectionPlayer,PacketKind};
         use crate::persistence::runtime::Snapshot;
-use zrn_world::Position;
+use super::stock::Position;
 use crate::server::survival;
 use std::collections::{HashMap,HashSet};
 use std::{io,time::{SystemTime,UNIX_EPOCH}};

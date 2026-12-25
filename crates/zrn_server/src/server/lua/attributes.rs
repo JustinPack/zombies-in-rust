@@ -245,62 +245,62 @@ fn install_item_attribute_reads(lua: &Lua, api: &Table) -> mlua::Result<()> {
     items.raw_set("getEjectAmmoSound", lua.create_function(move |_, item: Table| {
         let mut frame = WeaponTextRead { tables: vec![item], texts: Vec::new() };
         let index = crate::native_methods::migrated_b7090e33839990e7a3b9(&mut frame, 0,
-            |s, h| Ok(s.hold_table(s.table(Some(h))?.call_method::<Option<Table>>("getScriptItem", ())?)),
-            |s, h| Ok(s.hold_text(s.table(Some(h))?.call_method::<Option<String>>("getEjectAmmoSound", ())?)),
-        ).map_err(|fault| match fault { zrn_native_methods::native_methods::Fault::Access(e) => e, other => mlua::Error::runtime(format!("{:?}", other)) })?;
+            |s, h| Ok::<_, mlua::Error>(s.hold_table(s.table(h)?.call_method::<Option<Table>>("getScriptItem", ())?)),
+            |s, h| Ok::<_, mlua::Error>(s.hold_text(s.table(h)?.call_method::<Option<String>>("getEjectAmmoSound", ())?)),
+        )?;
         Ok(index.and_then(|i| frame.texts[i].clone()))
     })?)?;
     items.raw_set("getEjectAmmoStartSound", lua.create_function(move |_, item: Table| {
         let mut frame = WeaponTextRead { tables: vec![item], texts: Vec::new() };
         let index = crate::native_methods::migrated_4efdc244eee335c79796(&mut frame, 0,
-            |s, h| Ok(s.hold_table(s.table(Some(h))?.call_method::<Option<Table>>("getScriptItem", ())?)),
-            |s, h| Ok(s.hold_text(s.table(Some(h))?.call_method::<Option<String>>("getEjectAmmoStartSound", ())?)),
-        ).map_err(|fault| match fault { zrn_native_methods::native_methods::Fault::Access(e) => e, other => mlua::Error::runtime(format!("{:?}", other)) })?;
+            |s, h| Ok::<_, mlua::Error>(s.hold_table(s.table(h)?.call_method::<Option<Table>>("getScriptItem", ())?)),
+            |s, h| Ok::<_, mlua::Error>(s.hold_text(s.table(h)?.call_method::<Option<String>>("getEjectAmmoStartSound", ())?)),
+        )?;
         Ok(index.and_then(|i| frame.texts[i].clone()))
     })?)?;
     items.raw_set("getEjectAmmoStopSound", lua.create_function(move |_, item: Table| {
         let mut frame = WeaponTextRead { tables: vec![item], texts: Vec::new() };
         let index = crate::native_methods::migrated_690bc3631417ea586170(&mut frame, 0,
-            |s, h| Ok(s.hold_table(s.table(Some(h))?.call_method::<Option<Table>>("getScriptItem", ())?)),
-            |s, h| Ok(s.hold_text(s.table(Some(h))?.call_method::<Option<String>>("getEjectAmmoStopSound", ())?)),
-        ).map_err(|fault| match fault { zrn_native_methods::native_methods::Fault::Access(e) => e, other => mlua::Error::runtime(format!("{:?}", other)) })?;
+            |s, h| Ok::<_, mlua::Error>(s.hold_table(s.table(h)?.call_method::<Option<Table>>("getScriptItem", ())?)),
+            |s, h| Ok::<_, mlua::Error>(s.hold_text(s.table(h)?.call_method::<Option<String>>("getEjectAmmoStopSound", ())?)),
+        )?;
         Ok(index.and_then(|i| frame.texts[i].clone()))
     })?)?;
     items.raw_set("getInsertAmmoSound", lua.create_function(move |_, item: Table| {
         let mut frame = WeaponTextRead { tables: vec![item], texts: Vec::new() };
         let index = crate::native_methods::migrated_45406b742294c40e9a4b(&mut frame, 0,
-            |s, h| Ok(s.hold_table(s.table(Some(h))?.call_method::<Option<Table>>("getScriptItem", ())?)),
-            |s, h| Ok(s.hold_text(s.table(Some(h))?.call_method::<Option<String>>("getInsertAmmoSound", ())?)),
-        ).map_err(|fault| match fault { zrn_native_methods::native_methods::Fault::Access(e) => e, other => mlua::Error::runtime(format!("{:?}", other)) })?;
+            |s, h| Ok::<_, mlua::Error>(s.hold_table(s.table(h)?.call_method::<Option<Table>>("getScriptItem", ())?)),
+            |s, h| Ok::<_, mlua::Error>(s.hold_text(s.table(h)?.call_method::<Option<String>>("getInsertAmmoSound", ())?)),
+        )?;
         Ok(index.and_then(|i| frame.texts[i].clone()))
     })?)?;
     items.raw_set("getInsertAmmoStartSound", lua.create_function(move |_, item: Table| {
         let mut frame = WeaponTextRead { tables: vec![item], texts: Vec::new() };
         let index = crate::native_methods::migrated_052f27e1463c1e5f987e(&mut frame, 0,
-            |s, h| Ok(s.hold_table(s.table(Some(h))?.call_method::<Option<Table>>("getScriptItem", ())?)),
-            |s, h| Ok(s.hold_text(s.table(Some(h))?.call_method::<Option<String>>("getInsertAmmoStartSound", ())?)),
-        ).map_err(|fault| match fault { zrn_native_methods::native_methods::Fault::Access(e) => e, other => mlua::Error::runtime(format!("{:?}", other)) })?;
+            |s, h| Ok::<_, mlua::Error>(s.hold_table(s.table(h)?.call_method::<Option<Table>>("getScriptItem", ())?)),
+            |s, h| Ok::<_, mlua::Error>(s.hold_text(s.table(h)?.call_method::<Option<String>>("getInsertAmmoStartSound", ())?)),
+        )?;
         Ok(index.and_then(|i| frame.texts[i].clone()))
     })?)?;
     items.raw_set("getInsertAmmoStopSound", lua.create_function(move |_, item: Table| {
         let mut frame = WeaponTextRead { tables: vec![item], texts: Vec::new() };
         let index = crate::native_methods::migrated_fd972eea7281dc6d99a8(&mut frame, 0,
-            |s, h| Ok(s.hold_table(s.table(Some(h))?.call_method::<Option<Table>>("getScriptItem", ())?)),
-            |s, h| Ok(s.hold_text(s.table(Some(h))?.call_method::<Option<String>>("getInsertAmmoStopSound", ())?)),
-        ).map_err(|fault| match fault { zrn_native_methods::native_methods::Fault::Access(e) => e, other => mlua::Error::runtime(format!("{:?}", other)) })?;
+            |s, h| Ok::<_, mlua::Error>(s.hold_table(s.table(h)?.call_method::<Option<Table>>("getScriptItem", ())?)),
+            |s, h| Ok::<_, mlua::Error>(s.hold_text(s.table(h)?.call_method::<Option<String>>("getInsertAmmoStopSound", ())?)),
+        )?;
         Ok(index.and_then(|i| frame.texts[i].clone()))
     })?)?;
     items.raw_set("getNoiseDuration", lua.create_function(move |_, item: Table| {
         crate::native_methods::migrated_7211af6c56530e9a4e5a(&mut ItemRead(vec![item]), 0,
-            |s, h| Ok(s.hold(s.table(Some(h))?.call_method::<Option<Table>>("getScriptItem", ())?)),
-            |s, h| s.table(Some(h))?.call_method::<i32>("getNoiseDuration", ()),
-        ).map_err(|fault| match fault { zrn_native_methods::native_methods::Fault::Access(e) => e, other => mlua::Error::runtime(format!("{:?}", other)) })
+            |s, h| Ok::<_, mlua::Error>(s.hold(s.table(h)?.call_method::<Option<Table>>("getScriptItem", ())?)),
+            |s, h| s.table(h)?.call_method::<i32>("getNoiseDuration", ()),
+        )
     })?)?;
     items.raw_set("isManuallyRemoveSpentRounds", lua.create_function(move |_, item: Table| {
         crate::native_methods::migrated_ed1944c8500c91e93ecd(&mut ItemRead(vec![item]), 0,
-            |s, h| Ok(s.hold(s.table(Some(h))?.call_method::<Option<Table>>("getScriptItem", ())?)),
-            |s, h| s.table(Some(h))?.call_method::<bool>("isManuallyRemoveSpentRounds", ()),
-        ).map_err(|fault| match fault { zrn_native_methods::native_methods::Fault::Access(e) => e, other => mlua::Error::runtime(format!("{:?}", other)) })
+            |s, h| Ok::<_, mlua::Error>(s.hold(s.table(h)?.call_method::<Option<Table>>("getScriptItem", ())?)),
+            |s, h| s.table(h)?.call_method::<bool>("isManuallyRemoveSpentRounds", ()),
+        )
     })?)?;
     // Keep all direct and indirect handles local to the ItemRead frame.
     let calls = lua.create_table()?;

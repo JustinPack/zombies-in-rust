@@ -305,47 +305,47 @@ fn item_leaf_accessors(lua: &Lua) -> mlua::Result<Table> {
     write::<f32>(lua, &part, "setSpreadModifier", crate::native_methods::migrated_05f30c25176b94ceba60)?;
     write::<f32>(lua, &part, "setUseDelta", crate::native_methods::migrated_1ba089db22cdc3998cf8)?;
     write::<f32>(lua, &part, "setWeightModifier", crate::native_methods::migrated_986f9eb3d9dce26ed74a)?;
-    base.raw_set("IsWeapon", lua.create_function(|_, ()| Ok(crate::native_methods::migrated_65524cd08b6bab15565f())).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?)?;
-    leaf.raw_set("IsWeapon", lua.create_function(|_, ()| Ok(crate::native_methods::migrated_011f5021e7ea91011fe3())).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?)?;
-    leaf.raw_set("getAimingMod", lua.create_function(|_, ()| Ok(crate::native_methods::migrated_a65eebbecaaab9bd34ce())).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?)?;
+    base.raw_set("IsWeapon", lua.create_function(|_, ()| Ok(crate::native_methods::migrated_65524cd08b6bab15565f())).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?)?;
+    leaf.raw_set("IsWeapon", lua.create_function(|_, ()| Ok(crate::native_methods::migrated_011f5021e7ea91011fe3())).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?)?;
+    leaf.raw_set("getAimingMod", lua.create_function(|_, ()| Ok(crate::native_methods::migrated_a65eebbecaaab9bd34ce())).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?)?;
     leaf.raw_set("isAimed", lua.create_function(|_, mut fields: Table| {
         crate::native_methods::migrated_2bff789318e80f5b0e9b(&mut fields, (), |f, _| f.raw_get("isAimedFirearm"),
             |f, _| f.raw_get("isAimedHandWeapon"))
-    }).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?)?;
+    }).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?)?;
     leaf.raw_set("usesExternalMagazine", lua.create_function(|_, mut owner: Table| {
         crate::native_methods::migrated_0ed91d1e6bb840ee013d(&mut owner, (), |o, _| {
-            Ok(o.call_method::<Option<mlua::String>>("getMagazineType", ()).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.map(|_| ()))
+            Ok(o.call_method::<Option<mlua::String>>("getMagazineType", ()).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?.map(|_| ()))
         })
     })?)?;
     leaf.raw_set("isInstantExplosion", lua.create_function(|_, mut pair: (Table,Table)| {
         crate::native_methods::migrated_436cf32b24e26ccbe709(&mut pair, (), |p, _| p.0.raw_get("explosionTimer"),
             |p, _| p.0.raw_get("sensorRange"), |p, _| p.1.call_method("getRemoteControlID", ()),
             |p, _| p.1.call_method("canBeRemote", ()))
-    }).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?)?;
+    }).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?)?;
     leaf.raw_set("isReloadable", lua.create_function(|_, (mut owner, actor): (Table,Option<Table>)| {
         crate::native_methods::migrated_f0b24efea92e391be9b6(&mut owner, false, actor.map(|_| true),
             |o, _| o.call_method("isRanged", ()))
-    }).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?)?;
+    }).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?)?;
     leaf.raw_set("isSelectFire", lua.create_function(|_, mut value: Option<Table>| {
         crate::native_methods::migrated_e3baaf6b83c89e98006a(&mut value, false,
             |v, _| Ok(v.as_ref().map(|_| true)),
-            |v, _| v.as_ref().ok_or_else(super::bad).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.call_method("size", ()))
+            |v, _| v.as_ref().ok_or_else(super::bad).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?.call_method("size", ()))
     })?)?;
     leaf.raw_set("setContainsClip", lua.create_function(|_, (fields, owner, value): (Table,Table,bool)| {
         crate::native_methods::migrated_947a64eafdc27e7f443b(&mut (fields,owner), (), value,
             |p, _| p.1.call_method("usesExternalMagazine", ()),
             |p, _, v| p.0.raw_set("containsClip", v))
-    }).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?)?;
+    }).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?)?;
     leaf.raw_set("setRoundChambered", lua.create_function(|_, (mut fields, value): (Table,bool)| {
         crate::native_methods::migrated_0ce8d3bb79f9bfeb3e9b(&mut fields, (), value, |f, _| f.raw_get("haveChamber"),
             |f, _, v| f.raw_set("roundChambered", v))
-    }).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?)?;
+    }).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?)?;
     leaf.raw_set("setBloodLevel", lua.create_function(|_, (mut fields, value): (Table,f32)| {
         crate::native_methods::migrated_89555f8b02e7150b20b0(&mut fields, (), value,
             |_, a, b| Ok(if b.is_nan() { b } else { a.min(b) }),
             |_, a, b| Ok(if b.is_nan() { b } else if b == 0.0 { 0.0 } else { a.max(b) }),
             |f, _, v| f.raw_set("bloodLevel", v))
-    }).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?)?;
+    }).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?)?;
     out.raw_set("base", base)?;
     out.raw_set("leaf", leaf)?;
     out.raw_set("onCreateArmorSchematic", lua.create_function(|_, (book, pool, assign): (Table, Table, mlua::Function)| {
@@ -396,7 +396,7 @@ fn item_leaf_accessors(lua: &Lua) -> mlua::Result<Table> {
             crate::native_methods::migrated_1670861f6e7645c8246e(&mut (item,leaf), Some(()), |state, _| Ok(state.1),
                 |state, _| state.0.call_method::<bool>("isBroken", ()))
         }
-    }).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?)?;
+    }).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?)?;
     // Resolve referenced objects for one invocation. Two handles compare
     // equal precisely when the Lua tables are the same object in this VM.
     struct LeafView {
@@ -426,26 +426,26 @@ fn item_leaf_accessors(lua: &Lua) -> mlua::Result<Table> {
     derived.raw_set("canBeActivated", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_3c58dda63cbce59710a8(&mut view, 0,
-            |v, _| { let value = v.fields.raw_get("activeLight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?; Ok(v.keep(value)) },
+            |v, _| { let value = v.fields.raw_get("activeLight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?; Ok(v.keep(value)) },
             |v, h| v.parent.raw_get::<mlua::Function>("canBeActivated")?.call::<bool>(v.object(h)?.clone()),
             |v, h| v.object(h)?.call_method::<bool>("canBeActivated", ()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("canEmitLight", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_958db475eb8d533ab715(&mut view, 0,
-            |v, _| { let value = v.fields.raw_get("activeLight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?; Ok(v.keep(value)) },
+            |v, _| { let value = v.fields.raw_get("activeLight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?; Ok(v.keep(value)) },
             |v, h| v.parent.raw_get::<mlua::Function>("canEmitLight")?.call::<bool>(v.object(h)?.clone()),
             |v, h| v.object(h)?.call_method::<bool>("canEmitLight", ()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("getAllWeaponParts", lua.create_function(|_, (owner, fields, parent, other): (Table, Table, Table, Option<Table>)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let other = view.keep(other);
         let result = crate::native_methods::migrated_d9b95a02d7566e537baf(&mut view, 0, other,
-            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.call_method::<()>("clear", ()),
+            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?.call_method::<()>("clear", ()),
             |v, _| { let value = v.fields.raw_get("attachmentList")?; Ok(v.keep(value)) },
             |v, h, src| v.object(h)?.call_method::<bool>("addAll", v.object(src)?.clone()),
         )?;
@@ -454,107 +454,109 @@ fn item_leaf_accessors(lua: &Lua) -> mlua::Result<Table> {
     derived.raw_set("getCriticalChance", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_68e496e61b03c80e4a16(&mut view, 0,
-            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.call_method::<bool>("hasSharpness", ()),
+            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?.call_method::<bool>("hasSharpness", ()),
             |v, _| v.fields.raw_get::<f32>("criticalChance"),
             |v, h| v.object(h)?.call_method::<f32>("getSharpness", ()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e)).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e))).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("getCriticalDamageMultiplier", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_a53c26b59a5c63c4e469(&mut view, 0,
-            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.call_method::<bool>("hasSharpness", ()),
+            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?.call_method::<bool>("hasSharpness", ()),
             |v, _| v.fields.raw_get::<f32>("criticalDamageMultiplier"),
             |v, h| v.object(h)?.call_method::<f32>("getSharpnessMultiplier", ()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e)).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e))).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("getCurrentUsesFloat", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_50a9b2035132e24c1b2e(&mut view, 0,
-            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.raw_get::<i32>(7),
+            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?.raw_get::<i32>(7),
             |v, _| v.fields.raw_get::<f32>("useDelta"),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e)).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e))).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("getDoorDamage", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_86c6b9d18960ae39becf(&mut view, 0,
             |v, _| v.fields.raw_get::<i32>("doorDamage"),
-            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.call_method::<f32>("getSharpnessMultiplier", ()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e)).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?.call_method::<f32>("getSharpnessMultiplier", ()),
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e))).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("getLightDistance", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_d279a80e3c932848181b(&mut view, 0,
-            |v, _| { let value = v.fields.raw_get("activeLight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?; Ok(v.keep(value)) },
+            |v, _| { let value = v.fields.raw_get("activeLight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?; Ok(v.keep(value)) },
             |v, h| v.parent.raw_get::<mlua::Function>("getLightDistance")?.call::<i32>(v.object(h)?.clone()),
             |v, h| v.object(h)?.call_method::<i32>("getLightDistance", ()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("getLightStrength", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_43ab24df8faac454e3bf(&mut view, 0,
-            |v, _| { let value = v.fields.raw_get("activeLight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?; Ok(v.keep(value)) },
+            |v, _| { let value = v.fields.raw_get("activeLight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?; Ok(v.keep(value)) },
             |v, h| v.parent.raw_get::<mlua::Function>("getLightStrength")?.call::<f32>(v.object(h)?.clone()),
             |v, h| v.object(h)?.call_method::<f32>("getLightStrength", ()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("getWeight", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_2c69d35efc3cea6b2ae0(&mut view, 0,
-            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.call_method::<f32>("getActualWeight", ()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e)).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+            crate::native_methods::HostVirtualHandWeaponGetActualWeightOpbcfd5db02f::new(|v: &mut LeafView, h: usize, ()| {
+                v.object(Some(h))?.call_method::<f32>("getActualWeight", ())
+            }),
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
         Ok(result)
     })?)?;
     derived.raw_set("getEffectiveWeight", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_8dfcade43792ef205180(&mut view, 0,
-            |_, _| Ok::<_, mlua::Error>(()),
-            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.call_method::<f32>("getActualWeight", ()),
-            |_, (a, b)| Ok(a.max(b)),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e)).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+            crate::native_methods::HostVirtualHandWeaponGetWeightOp6eb00b1151::new(|_: &mut LeafView, _: usize| Ok(())),
+            crate::native_methods::HostVirtualHandWeaponGetActualWeightOpbcfd5db02f::new(|v: &mut LeafView, h: usize, ()| v.object(Some(h))?.call_method::<f32>("getActualWeight", ())),
+            crate::native_methods::HostStaticMathMaxOp844e3e347c::new(|_: &mut LeafView, (a, b): (f32, f32)| Ok(a.max(b))),
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
         Ok(result)
     })?)?;
     derived.raw_set("getWeaponPartWeightModifier", lua.create_function(|_, (owner, fields, parent, part): (Table, Table, Table, Option<Table>)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let part = view.keep(part);
         let result = crate::native_methods::migrated_717f92b8263ea2f7cbe2(&mut view, part,
-            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.call_method::<f32>("getWeightModifier", ()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e)).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+            crate::native_methods::HostVirtualWeaponPartGetWeightModifierOp88f96afbd1::new(|v: &mut LeafView, h: usize, ()| v.object(Some(h))?.call_method::<f32>("getWeightModifier", ())),
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
         Ok(result)
     })?)?;
     derived.raw_set("getLowLightBonus", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_bc134087e305c1cedf7e(&mut view, 0,
-            |v, _| { let value = v.fields.raw_get("activeSight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?; Ok(v.keep(value)) },
+            |v, _| { let value = v.fields.raw_get("activeSight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?; Ok(v.keep(value)) },
             |v, h| v.object(h)?.call_method::<f32>("getLowLightBonus", ()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("getMaxDamage", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_8c25dae45b68ac24ade6(&mut view, 0,
             |v, _| v.fields.raw_get::<f32>("maxDamage"),
-            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.call_method::<bool>("hasSharpness", ()),
+            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?.call_method::<bool>("hasSharpness", ()),
             |v, h| v.object(h)?.call_method::<f32>("getMinDamage", ()),
             |v, h| v.object(h)?.call_method::<f32>("getSharpnessMultiplier", ()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e)).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e))).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("getMaxRange", lua.create_function(|lua, (owner, fields, parent, other): (Table, Table, Table, Option<Table>)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let other = view.keep(other);
         let result = crate::native_methods::migrated_ea6605c3f5c5245272c7(&mut view, 0, other,
-            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.call_method::<bool>("isRanged", ()),
+            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?.call_method::<bool>("isRanged", ()),
             |v, _| v.fields.raw_get::<f32>("maxRange"),
             |v, h| v.object(h)?.call_method::<f32>("getAimingPerkRangeModifier", ()),
             |v| { let token = lua.globals().raw_get::<Table>("Perks")?.raw_get::<Table>("Aiming")?; Ok(v.keep(Some(token))) },
             |v, h, k| v.object(h)?.call_method::<i32>("getPerkLevel", v.object(k)?.clone()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("getMaxUses", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
@@ -562,19 +564,19 @@ fn item_leaf_accessors(lua: &Lua) -> mlua::Result<Table> {
         let result = crate::native_methods::migrated_bee10ce786872d92e6f2(&mut view, 0,
             |v, _| v.fields.raw_get::<f32>("useDelta"),
             |_, x| Ok(x.floor()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e)).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e)).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e))).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e))).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("getMinSightRange", lua.create_function(|lua, (owner, fields, parent, other): (Table, Table, Table, Option<Table>)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let other = view.keep(other);
         let result = crate::native_methods::migrated_3ae462dc5166102381e4(&mut view, 0, other,
-            |v, _| { let value = v.fields.raw_get("activeSight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?; Ok(v.keep(value)) },
+            |v, _| { let value = v.fields.raw_get("activeSight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?; Ok(v.keep(value)) },
             |v, _| v.fields.raw_get::<f32>("minSightRange"),
             |v| { let token = lua.globals().raw_get::<Table>("Perks")?.raw_get::<Table>("Aiming")?; Ok(v.keep(Some(token))) },
             |v, h, k| v.object(h)?.call_method::<i32>("getPerkLevel", v.object(k)?.clone()),
             |v, h| v.object(h)?.call_method::<f32>("getMinSightRange", ()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("getRecoilDelay", lua.create_function(|lua, (owner, fields, parent, other): (Table, Table, Table, Option<Table>)| {
@@ -582,27 +584,27 @@ fn item_leaf_accessors(lua: &Lua) -> mlua::Result<Table> {
         let other = view.keep(other);
         let result = crate::native_methods::migrated_7e12ca4f2626345b46c3(&mut view, 0, other,
             |v, _| v.fields.raw_get::<i32>("recoilDelay"),
-            |v| { let token = lua.globals().raw_get::<Table>("Perks").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.raw_get::<Table>("Aiming")?; Ok(v.keep(Some(token))) },
+            |v| { let token = lua.globals().raw_get::<Table>("Perks").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?.raw_get::<Table>("Aiming")?; Ok(v.keep(Some(token))) },
             |v, h, k| v.object(h)?.call_method::<i32>("getPerkLevel", v.object(k)?.clone()),
             |v| { let token = lua.globals().raw_get::<Table>("Perks")?.raw_get::<Table>("Strength")?; Ok(v.keep(Some(token))) },
             |v, h| { let t = v.object(h)?.call_method::<Option<Table>>("getPrimaryHandItem", ())?; Ok(v.keep(t)) },
             |_, a, b| Ok(a.max(b)),
             |v, h| { let t = v.object(h)?.call_method::<Option<Table>>("getSecondaryHandItem", ())?; Ok(v.keep(t)) },
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("getTreeDamage", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_8ee97e56a7e4fa22b326(&mut view, 0,
             |v, _| v.fields.raw_get::<i32>("treeDamage"),
-            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.call_method::<f32>("getSharpnessMultiplier", ()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e)).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?.call_method::<f32>("getSharpnessMultiplier", ()),
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e))).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("getWeaponSprite", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_d62fb25095451c69802e(&mut view, 0,
-            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.call_method::<i32>("getModelIndex", ()),
+            |v, h| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?.call_method::<i32>("getModelIndex", ()),
             |v, _| { let text = v.fields.raw_get("weaponSprite")?; Ok(v.string(text)) },
             |v, h| { let t = v.object(h)?.call_method::<Option<Table>>("getWeaponSpritesByIndex", ())?; Ok(v.keep(t)) },
             |v, h, i| {
@@ -620,19 +622,19 @@ fn item_leaf_accessors(lua: &Lua) -> mlua::Result<Table> {
     derived.raw_set("isTorchCone", lua.create_function(|_, (owner, fields, parent): (Table, Table, Table)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_e0b51e27c985d25e8beb(&mut view, 0,
-            |v, _| { let value = v.fields.raw_get("activeLight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?; Ok(v.keep(value)) },
+            |v, _| { let value = v.fields.raw_get("activeLight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?; Ok(v.keep(value)) },
             |v, h| v.parent.raw_get::<mlua::Function>("isTorchCone")?.call::<bool>(v.object(h)?.clone()),
             |v, h| v.object(h)?.call_method::<bool>("isTorchCone", ()),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("setActivated", lua.create_function(|_, (owner, fields, parent, other): (Table, Table, Table, bool)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_61fcd70219cb5f65de4a(&mut view, 0, other,
-            |v, _| { let value = v.fields.raw_get("activeLight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?; Ok(v.keep(value)) },
+            |v, _| { let value = v.fields.raw_get("activeLight").map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?; Ok(v.keep(value)) },
             |v, h, x| v.parent.raw_get::<mlua::Function>("setActivated")?.call::<()>((v.object(h)?.clone(), x)),
             |v, h, x| v.object(h)?.call_method::<()>("setActivated", x),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("setCurrentUsesFloat", lua.create_function(|_, (owner, fields, parent, other): (Table, Table, Table, f32)| {
@@ -641,15 +643,15 @@ fn item_leaf_accessors(lua: &Lua) -> mlua::Result<Table> {
             |_, x, a, b| Ok(x.clamp(a, b)),
             |v, _| v.fields.raw_get::<f32>("useDelta"),
             |_, x| Ok((f64::from(x) + 0.5).floor() as i32),
-            |v, h, n| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.raw_set(7, n),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e)).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+            |v, h, n| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?.raw_set(7, n),
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e))).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     derived.raw_set("setUsedDelta", lua.create_function(|_, (owner, fields, parent, other): (Table, Table, Table, f32)| {
         let mut view = LeafView { refs: vec![owner], fields, parent, text: None };
         let result = crate::native_methods::migrated_ebd171256d710544939a(&mut view, 0, other,
-            |v, h, x| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?.call_method::<()>("setCurrentUsesFloat", x),
-        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e)).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(e))?;
+            |v, h, x| v.object(h).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?.call_method::<()>("setCurrentUsesFloat", x),
+        ).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e))).map_err(|e| <mlua::Error as zrn_native_methods::ProjectionError>::from_access(zrn_native_methods::Fault::Access(e)))?;
         Ok(result)
     })?)?;
     out.raw_set("derived", derived)?;

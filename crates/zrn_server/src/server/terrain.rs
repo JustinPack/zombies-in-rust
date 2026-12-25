@@ -1508,6 +1508,7 @@ impl Projection {
             doors: take(&self.doors, &mut d.seen_doors),
             lights: take(&self.lights, &mut d.seen_lights),
             power: take(&self.power, &mut d.seen_power),
+            power_ranges: self.power_ranges.clone(),
         }
     }
 }

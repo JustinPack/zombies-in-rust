@@ -1,12 +1,13 @@
 
+//! Closed non-Steam 42.22.2 prepared-world host. The wire codecs in `stock`
+//! and `starter` are adapted from the independent Rust comparison server.
+//! The native Application remains the sole player and world authority.
+
 fn free_login_slot(occupied: u64, capacity: usize) -> Option<u8> {
     let slot = occupied.trailing_ones() as u8;
     (usize::from(slot) < capacity && slot < 64).then_some(slot)
 }
 
-//! Closed non-Steam 42.22.2 prepared-world host. The wire codecs in `stock`
-//! and `starter` are adapted from the independent Rust comparison server.
-//! The native Application remains the sole player and world authority.
 mod administration;
 mod appliances;
 mod remote_positions;
@@ -216,7 +217,7 @@ mod network_frame;
 // advertised slot precedes world entry and is unrelated to Application's
 // admission order, durable owner, save ID or internal network ID.
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[derive(PartialEq, Eq)] struct Identity {
+struct Identity {
     owner: OwnerId,
     slot: u8,
 }
