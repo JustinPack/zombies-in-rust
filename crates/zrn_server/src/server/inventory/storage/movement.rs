@@ -44,19 +44,33 @@ impl Changes {
         {
             return None;
         }
-        change.ground.bind(w, p, r, reserved, q)?;
-        change.bags.bind(w, p, r, &mut change.edits, q)?;
+        if change.ground.bind(w, p, r, reserved, q).is_none() {
+            eprintln!("Changes denied: reason=ground_bind");
+            return None;
+        }
+        if change.bags.bind(w, p, r, &mut change.edits, q).is_none() {
+            eprintln!("Changes denied: reason=bags_bind");
+            return None;
+        }
         for &leg in &r.legs {
             for key in [leg.from, leg.to].into_iter().flatten() {
                 if change.sites.contains_key(&key) {
                     continue;
                 }
-                let s = w.storage.site(key)?;
+                let Some(s) = w.storage.site(key) else {
+                    eprintln!("Changes denied: reason=site_missing key={key}");
+                    return None;
+                };
                 let accessible = match &s.vehicle {
                     Some(part) => part.access(s.tile, p, w, seat),
                     None => seat.is_none() && s.access(key, p, w),
                 };
-                if !p.downloads.received_chunk((s.tile.0 / 8, s.tile.1 / 8)) || !accessible {
+                if !p.downloads.received_chunk((s.tile.0 / 8, s.tile.1 / 8)) {
+                    eprintln!("Changes denied: reason=chunk_not_received key={key} tile={:?}", s.tile);
+                    return None;
+                }
+                if !accessible {
+                    eprintln!("Changes denied: reason=inaccessible key={key} tile={:?}", s.tile);
                     return None;
                 }
                 // A preflight may name an unrolled site but cannot reserve
@@ -76,6 +90,7 @@ impl Changes {
                 change.ground.take(tile, leg.item, &mut change.edits)?
             } else {
                 if !p.known_keys.contains(&leg.item) {
+                    eprintln!("Changes denied: reason=unknown_key item={}", leg.item);
                     return None;
                 }
                 if let Some(slot) = personal.worn.iter().position(|&id| id == Some(leg.item)) {

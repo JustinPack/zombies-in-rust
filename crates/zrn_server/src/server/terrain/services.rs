@@ -282,7 +282,9 @@ impl Map {
                 ((cx * 8 + sq % 8, cy * 8 + sq / 8, n.div_euclid(64)), c, o.base.as_slice())
             }))
     }
-    pub(in crate::server) fn furniture(&self) -> impl Iterator<Item = (Tile, raw::Object, &[u8])> {
+    pub(in crate::server) fn furniture(
+        &self,
+    ) -> impl Iterator<Item = (Tile, raw::Object, &[u8], Vec<raw::Storage>)> {
         self.0
             .iter()
             .filter(|_| self.1 == Audit::Expanded || !self.2.storage_masks.is_empty())
@@ -292,7 +294,15 @@ impl Map {
                     .objects
                     .iter()
                     .filter(|r| {
-                        r.storage.is_some() || (self.1 == Audit::Expanded && r.appliance != 0)
+                        r.storage.is_some()
+                            || o.directory
+                                .storages
+                                .contains_key(&(r.square, r.slot))
+                            // Appliances (fridge/freezer/stove/microwave)
+                            // register their sites through the cooling
+                            // fallback in Storage::directory, which only
+                            // runs for objects yielded here.
+                            || r.appliance != 0
                     })
                     .map(move |&r| {
                         let n = i32::from(r.square);
@@ -301,6 +311,11 @@ impl Map {
                             (cx * 8 + sq % 8, cy * 8 + sq / 8, n.div_euclid(64)),
                             r,
                             o.base.as_slice(),
+                            o.directory
+                                .storages
+                                .get(&(r.square, r.slot))
+                                .cloned()
+                                .unwrap_or_default(),
                         )
                     })
             })

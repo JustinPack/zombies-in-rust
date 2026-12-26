@@ -185,6 +185,7 @@ const HELP: &str = "Native dedicated server — non-Steam 42.22.2, experimental
   addxp <pack-dir> <world-sha256> <existing-db> <account> <skill-id> <amount>
   ban|unban <pack-dir> <world-sha256> <existing-db> <account>
   passwd <pack-dir> <world-sha256> <existing-db> <account>  (stock credential via private stdin)
+  rebind <pack-dir> <world-sha256> <existing-db>  (re-bind accounts to the current pack identity)
   serve  <pack-dir> <world-sha256> <existing-db> <udp-port> [server.ini]  (loopback by default)
 See docs/NON_STEAM.md for preparation and limitations.";
 
@@ -237,6 +238,10 @@ fn main() -> io::Result<()> {
                 };
                 println!("{}\t{}\t{access}\t{state}", a.owner, a.name);
             }
+        }
+        [cmd, dir, hash, db] if cmd == "rebind" => {
+            pack(dir, hash)?.rebind(Path::new(db))?;
+            println!("Accounts re-bound to the current pack identity.");
         }
         [cmd, dir, hash, db, target] if cmd == "backup" => {
             let bytes = pack(dir, hash)?.backup(Path::new(db), Path::new(target))?;

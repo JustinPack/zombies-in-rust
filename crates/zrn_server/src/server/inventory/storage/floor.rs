@@ -1023,9 +1023,12 @@ impl Plan {
             }
             let (id, pos, _) = w.viewer(p)?;
             let here = pos.tile();
-            if !w.app.can_access(&admission, id.owner, here)
-                || !p.downloads.ground_visible(coord(here))
-            {
+            if !w.app.can_access(&admission, id.owner, here) {
+                eprintln!("Ground denied: reason=binding here={here:?}");
+                return None;
+            }
+            if !p.downloads.ground_visible(coord(here)) {
+                eprintln!("Ground denied: reason=ground_not_visible here={here:?}");
                 return None;
             }
             for (bag, square) in [
@@ -1055,9 +1058,12 @@ impl Plan {
             let Some(tile) = direct else { continue };
             let tile = if leg.dest_floor.is_some() {
                 if tile != here {
+                    eprintln!(
+                        "Ground denied: reason=drop_tile_mismatch dest={tile:?} here={here:?}"
+                    );
                     return None;
                 }
-                choose_drop(
+                match choose_drop(
                     w,
                     p,
                     here,
@@ -1066,9 +1072,16 @@ impl Plan {
                     reserved,
                     &displaced,
                     &mut extra,
-                )?
+                ) {
+                    Some(t) => t,
+                    None => {
+                        eprintln!("Ground denied: reason=choose_drop here={here:?}");
+                        return None;
+                    }
+                }
             } else {
                 if reserved.contains(&tile) || !reachable(w, p, here, tile) {
+                    eprintln!("Ground denied: reason=unreachable tile={tile:?} here={here:?}");
                     return None;
                 }
                 tile

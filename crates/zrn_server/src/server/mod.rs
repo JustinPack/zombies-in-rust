@@ -189,6 +189,10 @@ impl Prepared {
         self.verify()?;
         accounts::add(db, &self.identity(), name, secret)
     }
+    pub fn rebind(&self, db: &Path) -> io::Result<()> {
+        self.verify()?;
+        accounts::rebind(db, &self.identity())
+    }
     pub async fn serve(&self, db: &Path, port: u16, stop: oneshot::Receiver<()>) -> io::Result<()> {
         let (_, rx) = std::sync::mpsc::sync_channel(1);
         self.serve_with_controls(db, port, stop, rx).await
@@ -552,6 +556,8 @@ struct Host<'a> {
     reader: Option<terrain::Reader>,
     elapsed: u64,
     alarm_tick: u64,
+    // Opt-in verbatim inbound-frame recorder (ZR_DEBUG_FRAMES=1).
+    debug_frames: Option<std::fs::File>,
 }
 fn position(tile: (i32, i32, i32)) -> io::Result<Position> {
     let (Ok(x), Ok(y), -32..=31) = (i16::try_from(tile.0), i16::try_from(tile.1), tile.2) else {
@@ -716,7 +722,32 @@ impl<'a> Host<'a> {
             reader: None,
             elapsed: 0,
             alarm_tick: 0,
+            debug_frames: match std::env::var("ZR_DEBUG_FRAMES") {
+                Ok(v) if v != "0" && !v.is_empty() => {
+                    match std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("debug-frames.log")
+                    {
+                        Ok(f) => {
+                            println!("Debug frame recording enabled: debug-frames.log");
+                            Some(f)
+                        }
+                        Err(e) => {
+                            eprintln!("ZR_DEBUG_FRAMES: cannot open debug-frames.log: {e}");
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            },
         };
+        println!(
+            "Modes: items_enabled={} inventory_catalog={} picker={}",
+            host.world.pack.items.enabled(),
+            host.world.inventory.is_some(),
+            host.world.pack.picker.is_some()
+        );
         host.refresh_map_groups();
         let publication = host.prepare_climate();
         host.climate_tick(publication);
@@ -959,6 +990,27 @@ impl Host<'_> {
         true
     }
     fn dispatch(&mut self, i: usize, frame: &[u8], ms: u64) -> io::Result<PacketOutcome> {
+        // Dispatch trace for the interaction packets: entry line plus
+        // which handler claimed the frame (see the `claimed` logs below).
+        if let [134, 0, kind @ (120 | 122 | 197), rest @ ..] = frame {
+            let tx = rest.first().copied().unwrap_or(0);
+            let action = if *kind == 122 && rest.len() >= 5 && rest[1] == 1 {
+                let mut b = &rest[4..];
+                if b.len() >= 2 {
+                    let n = usize::from(u16::from_be_bytes([b[0], b[1]]));
+                    if b.len() >= 2 + n {
+                        String::from_utf8_lossy(&b[2..2 + n]).into_owned()
+                    } else {
+                        "<truncated>".to_owned()
+                    }
+                } else {
+                    "<short>".to_owned()
+                }
+            } else {
+                String::new()
+            };
+            eprintln!("Dispatch: kind={kind} tx={tx} len={} action={action:?}", frame.len());
+        }
         if let [134,0,116,b @ ..]=frame {return Ok(PacketOutcome::from_strict(self.answer_ping(i,b,ms)))}
         if frame==[0x86,0,2] {return Ok(PacketOutcome::from_valid(self.request_loading(i,ms)))}
         if frame.len()==11 && frame.starts_with(&[0x86,0,3]) {return Ok(PacketOutcome::from_valid(self.finish_loading(i,ms)))}
@@ -1078,6 +1130,7 @@ impl Host<'_> {
             && matches!(frame, [134, 0, 121 | 122, ..])
             && self.workout_request(i, frame, ms)?
         {
+            eprintln!("Dispatch claimed: kind=122 handler=workout_request");
             self.live[i].cancel_cargo_door(true);
             return Ok(PacketOutcome::Accepted);
         }
@@ -1152,30 +1205,35 @@ impl Host<'_> {
             return Ok(PacketOutcome::from_strict(self.correct_meal(i, input, ms)));
         }
         if matches!(frame, [134, 0, 121 | 122, ..]) && self.treatment_request(i, frame, ms)? {
+            eprintln!("Dispatch claimed: kind=122 handler=treatment_request");
             return Ok(PacketOutcome::Accepted);
         }
         if matches!(frame, [134, 0, 19 | 120, ..] | [134, 0, 122 | 123, _, 1, ..]) {
             self.live[i].cancel_treatment(true);
         }
         if matches!(frame, [134, 0, 121 | 122, ..]) && self.handcraft_request(i, frame, ms)? {
+            eprintln!("Dispatch claimed: kind=122 handler=handcraft_request");
             return Ok(PacketOutcome::Accepted);
         }
         if matches!(frame, [134, 0, 19 | 120, ..] | [134, 0, 122 | 123, _, 1, ..]) {
             self.live[i].cancel_handcraft(true);
         }
         if matches!(frame, [134, 0, 121 | 122, ..]) && self.reading_request(i, frame, ms)? {
+            eprintln!("Dispatch claimed: kind=122 handler=reading_request");
             return Ok(PacketOutcome::Accepted);
         }
         if matches!(frame, [134, 0, 19 | 120, ..] | [134, 0, 122 | 123, _, 1, ..]) {
             self.live[i].cancel_reading(true);
         }
         if matches!(frame, [134, 0, 121 | 122, ..]) && self.consolidation_request(i, frame, ms)? {
+            eprintln!("Dispatch claimed: kind=122 handler=consolidation_request");
             return Ok(PacketOutcome::Accepted);
         }
         if matches!(frame, [134, 0, 19 | 120, ..] | [134, 0, 122 | 123, _, 1, ..]) {
             self.live[i].cancel_consolidation(true);
         }
         if matches!(frame, [134, 0, 121 | 122, ..]) && self.meal_request(i, frame, ms)? {
+            eprintln!("Dispatch claimed: kind=122 handler=meal_request");
             return Ok(PacketOutcome::Accepted);
         }
         if matches!(frame, [134, 0, 120, ..] | [134, 0, 122 | 123, _, 1, ..]) {
@@ -1190,8 +1248,9 @@ impl Host<'_> {
             self.live[i].cancel_clothing();
         }
         if let [134,0,118,request @ ..]=frame {return Ok(PacketOutcome::from_strict(self.map_details(i,request,ms)))}
-        if self.lighting_command(i,frame,ms)? {return Ok(PacketOutcome::Accepted)}
+        if self.lighting_command(i,frame,ms)? {eprintln!("Dispatch claimed: handler=lighting_command"); return Ok(PacketOutcome::Accepted)}
         if let Some(result) = self.script_packet(i, frame, ms) {
+            eprintln!("Dispatch claimed: handler=script_packet");
             return Ok(PacketOutcome::from_strict(result));
         }
         if let [134,1,11,body @ ..]=frame {
@@ -1257,6 +1316,7 @@ impl Host<'_> {
         // LuaTimedActionNew.stop sends GeneralAction.Reject, not a
         // second request. Never interpret a 121 payload as an action.
         if let [0x86, 0, 121, _, 0, 0, 0] | [0x86, 0, 122 | 123, ..] = frame {
+            eprintln!("Dispatch claimed: kind=122 handler=timed_action (catch-all)");
             return Ok(PacketOutcome::from_strict(self.timed_action(i, frame[2], &frame[3..], ms)));
         }
         if let [0x86, 0, 120, b @ ..] = frame {
@@ -1366,6 +1426,11 @@ impl Protocol for Host<'_> {
         }
     }
     fn frame(&mut self, link: Connection, frame: &[u8], ms: u64) -> io::Result<()> {
+        if let Some(f) = &mut self.debug_frames {
+            use std::io::Write as _;
+            let hex: String = frame.iter().map(|b| format!("{b:02x}")).collect();
+            let _ = writeln!(f, "ms={ms} addr={} len={} {hex}", link.addr, frame.len());
+        }
         let Some(i) = self.live.iter().position(|p| p.link == link) else {
             return Ok(());
         };

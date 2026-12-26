@@ -471,14 +471,18 @@ impl Inventory {
         // Opting into the dictionary binds a fresh enrollment identity. In
         // that mode the original three cabinets participate in the same
         // directory and transaction store as all other verified furniture.
-        let catalog = if pack.items.enabled() {
-            None
-        } else {
-            Catalog::import(map)?
+        // The catalog location store only exists in catalog mode; a DB
+        // created in either mode must not be rejected by the other.
+        if pack.items.enabled() {
+            return Ok(None);
+        }
+        let Some(mut catalog) = Catalog::import(map)? else {
+            return Ok(None);
         };
         let origins = catalog
+            .items
             .iter()
-            .flat_map(|c| c.items.iter().map(|i| (i.id, i.home)))
+            .map(|i| (i.id, i.home))
             .collect::<Vec<_>>();
         let restore = |e| io::Error::other(format!("inventory restore: {e:?}"));
         let locations = store.item_locations(&origins).map_err(restore)?;
@@ -486,7 +490,6 @@ impl Inventory {
             return Ok(None);
         }
         pack.starter.verify_inventory()?;
-        let mut catalog = catalog.ok_or_else(invalid)?;
         catalog
             .looted
             .extend(store.looted_containers().map_err(restore)?);

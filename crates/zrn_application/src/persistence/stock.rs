@@ -169,6 +169,27 @@ pub fn create(
     Ok(())
 }
 
+/// Re-bind every account to a new pack identity (e.g. after enabling
+/// stock-items). Characters, doors and inventory bind by owner, not by
+/// fingerprint, so only the account rows change.
+pub fn rebind(path: &Path, fingerprint: &[u8; 32]) -> io::Result<()> {
+    let mut store =
+        CheckpointStore::open(path).map_err(|e| io::Error::other(format!("checkpoint: {e:?}")))?;
+    store.claim_host().map_err(io::Error::other)?;
+    let tx = store.conn.transaction().map_err(io::Error::other)?;
+    let changed = tx
+        .execute(
+            "UPDATE stock_account_v1 SET fingerprint=?1",
+            rusqlite::params![fingerprint],
+        )
+        .map_err(io::Error::other)?;
+    if changed == 0 {
+        return Err(io::Error::other("no accounts to rebind"));
+    }
+    tx.commit().map_err(io::Error::other)?;
+    Ok(())
+}
+
 pub fn add(
     path: &Path,
     fingerprint: &[u8; 32],

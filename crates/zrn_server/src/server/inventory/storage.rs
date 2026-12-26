@@ -274,12 +274,13 @@ impl BoxSite {
         }
     }
     fn access(&self, key: u16, p: &Peer, w: &WorldHost<'_>) -> bool {
+        let mut here: Option<Tile> = None;
         // Diagnostic: every denial names its gate. Loot and transfer
         // failures are otherwise indistinguishable silent Ok(true)s.
         macro_rules! deny {
             ($reason:expr) => {{
                 eprintln!(
-                    "Access denied: key={key} site={:?} reason={}",
+                    "Access denied: key={key} site={:?} here={here:?} reason={}",
                     self.tile, $reason
                 );
                 return false;
@@ -303,7 +304,8 @@ impl BoxSite {
         let Some((_, pos, _)) = w.viewer(p) else {
             deny!("no_viewer")
         };
-        let here = pos.tile();
+        here = Some(pos.tile());
+        let here = here.unwrap();
         if self.corpse.is_some() && !floor::reachable(w, p, here, self.tile) {
             deny!("corpse_unreachable")
         }
@@ -326,9 +328,12 @@ impl BoxSite {
             return true;
         }
         // Adjacency fallback: stand on the container tile, or on a
-        // cardinal neighbour with both static edges open, the chunk
-        // downloaded and no dynamic barrier between. Same gate
-        // `floor::reachable` uses for floor pickups.
+        // cardinal neighbour, with the chunk downloaded and no dynamic
+        // barrier between. Stock checks distance only -- the walk mask
+        // edge onto a furniture tile is closed because the object
+        // occupies the square, not because a wall separates the player
+        // from the container, so requiring crossing_open here made
+        // every container with a closed facing edge unlooted.
         if here == self.tile
             || here.0.abs_diff(self.tile.0) + here.1.abs_diff(self.tile.1) == 1
         {
@@ -337,23 +342,6 @@ impl BoxSite {
             }
             if w.app.world().obstructed(here, self.tile) {
                 deny!("obstructed")
-            }
-            if here != self.tile {
-                let dir = match (self.tile.0 - here.0, self.tile.1 - here.1) {
-                    (0, -1) => crate::world::Direction::North,
-                    (1, 0) => crate::world::Direction::East,
-                    (0, 1) => crate::world::Direction::South,
-                    (-1, 0) => crate::world::Direction::West,
-                    _ => deny!("not_adjacent"),
-                };
-                let fwd = w.app.world().crossing_open(here.0, here.1, here.2, dir);
-                let back = w
-                    .app
-                    .world()
-                    .crossing_open(self.tile.0, self.tile.1, self.tile.2, dir.opposite());
-                if fwd != Some(true) || back != Some(true) {
-                    deny!("crossing_closed")
-                }
             }
             return true;
         }
@@ -414,7 +402,20 @@ impl Storage {
             None
         };
         let mut pending = Vec::new();
-        let containers = map.furniture().flat_map(|(tile, o, base)| {
+        let containers = map.furniture().flat_map(|(tile, o, base, storages)| {
+            // Multi-container objects carry every compartment, in client
+            // container-index order. Single-container objects fall back to
+            // the legacy single-site + cooling detection below.
+            if !storages.is_empty() {
+                return storages
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(move |(index, slot)| {
+                        Some((tile, o, base, index as u8, slot?))
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter();
+            }
             let mut slots = [o.storage, None];
             if o.storage.is_none()
                 && let Some(selection) = &defs.cooling
@@ -430,6 +431,8 @@ impl Storage {
                 .into_iter()
                 .enumerate()
                 .filter_map(move |(index, slot)| Some((tile, o, base, index as u8, slot?)))
+                .collect::<Vec<_>>()
+                .into_iter()
         });
         for (tile, o, base, compartment, (at, end, capacity, kind)) in containers {
             let large = expanded::large_source(base, at);
@@ -553,6 +556,25 @@ impl Storage {
                 s.compartment,
             )
         });
+        // Diagnostic: dump registered sites in the spawn chunks so a
+        // missing compartment shows up at startup, not at transfer time.
+        for s in &result.sites {
+            if (1345..=1346).contains(&(s.tile.0 / 8))
+                && (1283..=1284).contains(&(s.tile.1 / 8))
+            {
+                eprintln!(
+                    "Site registered: tile={:?} slot={} compartment={} kind={} items={}",
+                    s.tile,
+                    s.slot,
+                    s.compartment,
+                    s.distribution
+                        .as_ref()
+                        .map(|d| d.kind)
+                        .unwrap_or("none"),
+                    s.items.len()
+                );
+            }
+        }
         for (n, s) in result.sites.iter().enumerate() {
             for (&id, item) in &s.items {
                 if result.materials.insert(id, item.clone()).is_some() {

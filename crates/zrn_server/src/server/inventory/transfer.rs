@@ -142,15 +142,40 @@ impl Batch {
                 .any(|l| l.source_bag.is_some() || l.dest_bag.is_some())
     }
     fn parse(w: &WorldHost<'_>, peer: &crate::server::Peer, mut b: &[u8]) -> Option<Self> {
-        let mut actor_field = b.get(2..)?;
-        crate::server::network_frame::ConnectionPlayer::parse(peer, &mut actor_field)?;
-        let catalog = w.inventory.is_some();
+        // Diagnostic: name the failing stage. A bare None here rejects
+        // every transfer with no server-side trace.
+        macro_rules! stage {
+            ($e:expr, $name:expr) => {{
+                match $e {
+                    Some(v) => v,
+                    None => {
+                        eprintln!(
+                            "Transfer parse: stage={} len={} head={:02x?}",
+                            $name,
+                            b.len(),
+                            &b[..b.len().min(16)]
+                        );
+                        return None;
+                    }
+                }
+            }};
+        }
+        let mut actor_field = stage!(b.get(2..), "actor_field");
+        stage!(
+            crate::server::network_frame::ConnectionPlayer::parse(peer, &mut actor_field),
+            "connection_player"
+        );
         if b.len() == 30 && (b[12] == 4 || b[12] == 7 && b[15] == 4) {
-            let r = if catalog {
-                Request::parse(b)
-            } else {
-                Request::parse_with(b, |wire| w.storage.lookup(wire))
-            }?;
+            let r = Request::parse_with(
+                b,
+                |wire| {
+                    DIRECTORY
+                        .iter()
+                        .find(|e| e.wire() == *wire)
+                        .map(|e| e.key)
+                        .or_else(|| w.storage.lookup(wire))
+                },
+            )?;
             if r.item <= 0 {
                 return None;
             }
@@ -183,34 +208,32 @@ impl Batch {
         }
         b = rest;
         let endpoint = |address: Address<'_>| -> Option<(Option<u16>, Option<i32>)> {
+            // Storage endpoints resolve in both modes: catalog mode only
+            // keeps the three audited cabinets in its own location store;
+            // every other furniture/corpse/vehicle/bag leg is planned by
+            // the storage path (see plan_transfer's branch rule).
             if let Address::VehicleBag(pos, id, slot, root) = address
-                && !catalog
                 && root > 0
             {
                 return Some((Some(w.storage.lookup_vehicle(pos, id, slot)?), Some(root)));
             }
-            if let Address::Vehicle(pos, id, slot) = address
-                && !catalog
-            {
+            if let Address::Vehicle(pos, id, slot) = address {
                 return Some((Some(w.storage.lookup_vehicle(pos, id, slot)?), None));
             }
-            if let Address::Corpse(pos, index) = address
-                && !catalog
-            {
+            if let Address::Corpse(pos, index) = address {
                 return Some((Some(w.storage.lookup_corpse(pos, index)?), None));
             }
             if let Address::Bag(0, id) = address
-                && !catalog
                 && id > 0
             {
                 return Some((None, Some(id)));
             }
             let key = address.resolve(|wire| {
-                if catalog {
-                    DIRECTORY.iter().find(|e| e.wire() == *wire).map(|e| e.key)
-                } else {
-                    w.storage.lookup(wire)
-                }
+                DIRECTORY
+                    .iter()
+                    .find(|e| e.wire() == *wire)
+                    .map(|e| e.key)
+                    .or_else(|| w.storage.lookup(wire))
             })?;
             Some((key, None))
         };
@@ -219,45 +242,45 @@ impl Batch {
         let mut floor_views = BTreeMap::new();
         let mut variant = None;
         for _ in 0..n {
-            let (id, rest) = b.split_at_checked(4)?;
+            let (id, rest) = stage!(b.split_at_checked(4), "entry_id");
             b = rest;
             let wire_item = i32::from_be_bytes(id.try_into().ok()?);
             let mut source_world = None;
             let mut dest_world = None;
-            let (item, from, source_bag, source_floor) = match Address::read(&mut b)? {
+            let (item, from, source_bag, source_floor) = match stage!(Address::read(&mut b), "source_address") {
                 Address::GroundItem((x, y, z), actual)
-                    if !catalog && (wire_item == -1 || wire_item == actual) =>
+                    if wire_item == -1 || wire_item == actual =>
                 {
                     (actual, None, None, Some((x, y, i32::from(z))))
                 }
-                Address::Floor((x, y, z), squares) if !catalog && squares.len() <= 9 => {
+                Address::Floor((x, y, z), squares) if squares.len() <= 9 => {
                     floor_views.insert(wire_item, squares.to_vec());
                     (wire_item, None, None, Some((x, y, i32::from(z))))
                 }
-                Address::GroundItem((x, y, z), root) if !catalog && root > 0 => {
+                Address::GroundItem((x, y, z), root) if root > 0 => {
                     source_world = Some((x, y, i32::from(z)));
                     (wire_item, None, Some(root), None)
                 }
                 address => {
-                    let (site, bag) = endpoint(address)?;
+                    let (site, bag) = stage!(endpoint(address), "source_endpoint");
                     (wire_item, site, bag, None)
                 }
             };
-            let (to, dest_bag, dest_floor) = match Address::read(&mut b)? {
+            let (to, dest_bag, dest_floor) = match stage!(Address::read(&mut b), "dest_address") {
                 // The optional floorXY list describes the UI's combined
                 // view. It never chooses a placement square or a source ID.
-                Address::Floor((x, y, z), squares) if !catalog && source_floor.is_none() => {
+                Address::Floor((x, y, z), squares) if source_floor.is_none() => {
                     if let Some(view) = Self::drop_view(x, y, squares) {
                         floor_views.insert(item, view);
                     }
                     (None, None, Some((x, y, i32::from(z))))
                 }
-                Address::GroundItem((x, y, z), root) if !catalog && root > 0 => {
+                Address::GroundItem((x, y, z), root) if root > 0 => {
                     dest_world = Some((x, y, i32::from(z)));
                     (None, Some(root), None)
                 }
                 address => {
-                    let (site, bag) = endpoint(address)?;
+                    let (site, bag) = stage!(endpoint(address), "dest_endpoint");
                     (site, bag, None)
                 }
             };
@@ -267,8 +290,7 @@ impl Batch {
             if (from, source_bag, source_floor) == (to, dest_bag, dest_floor) {
                 // Only a single authenticated local inventory loop can be
                 // a clothing variant. No duration, direction or placement.
-                if catalog
-                    || n != 1
+                if n != 1
                     || from.is_some()
                     || source_bag.is_some()
                     || source_floor.is_some()
@@ -295,12 +317,19 @@ impl Batch {
             });
         }
         // Placement and moveable extras have separate authority requirements.
-        (if variant.is_some() {
+        if !(if variant.is_some() {
             b.is_empty()
         } else {
             b == [0]
-        })
-        .then_some(Self {
+        }) {
+            eprintln!(
+                "Transfer parse: stage=trailer len={} head={:02x?}",
+                b.len(),
+                &b[..b.len().min(16)]
+            );
+            return None;
+        }
+        Some(Self {
             tx,
             variant,
             legs,
@@ -745,27 +774,45 @@ impl Host<'_> {
         ms: u64,
         prior: Option<&Quote>,
     ) -> Option<(Quote, Commit)> {
+        macro_rules! deny {
+            ($reason:expr) => {{
+                eprintln!(
+                    "Plan denied: tx={} legs={} reason={}",
+                    r.tx,
+                    r.legs.len(),
+                    $reason
+                );
+                return None;
+            }};
+        }
         let p = &self.live[i];
-        let id = p.active()?;
+        let Some(id) = p.active() else { deny!("not_active") };
         let Phase::Active { admission, .. } = p.phase else {
-            return None;
+            deny!("not_active_phase")
         };
         let seat = self.fleet.occupied(p.link);
         // Nested moves can change every ancestor's size, reduction and
         // serialized image. Keep their reservation exclusive to this player.
-        if p.overflow
-            || p.out.len() >= MAX_NOTIFICATIONS
-            || r.publication_limit() > MAX_NOTIFICATIONS
-            || !self
-                .survival
-                .summary(id.owner)
-                .is_some_and(|(_, hp)| hp > 0.)
-            || self.trade.active_for(p.link)
-            || seat.is_some() && self.world.inventory.is_some()
-            || p.transactions.editing_bags()
-            || (r.edits_bags() && !p.transactions.pending.is_empty())
+        if p.overflow {
+            deny!("overflow")
+        } else if p.out.len() >= MAX_NOTIFICATIONS {
+            deny!("out_full")
+        } else if r.publication_limit() > MAX_NOTIFICATIONS {
+            deny!("publication_limit")
+        } else if !self
+            .survival
+            .summary(id.owner)
+            .is_some_and(|(_, hp)| hp > 0.)
         {
-            return None;
+            deny!("dead")
+        } else if self.trade.active_for(p.link) {
+            deny!("trading")
+        } else if seat.is_some() && self.world.inventory.is_some() {
+            deny!("seated")
+        } else if p.transactions.editing_bags() {
+            deny!("editing_bags")
+        } else if r.edits_bags() && !p.transactions.pending.is_empty() {
+            deny!("bag_edit_pending")
         }
         let mut other = Reservations::new();
         let requested: BTreeSet<_> = r
@@ -785,7 +832,7 @@ impl Host<'_> {
                 .flatten()
                 .any(|id| requested.contains(&id))
             {
-                return None;
+                deny!("pending_conflict")
             }
             for (&key, space) in &a.quote.reserved {
                 let prior = other.entry(key).or_default();
@@ -795,14 +842,37 @@ impl Host<'_> {
             }
         }
         let mut q = Quote {
-            halves: self.survival.transfer_halves(id.owner)?,
+            halves: match self.survival.transfer_halves(id.owner) {
+                Some(v) => v,
+                None => deny!("transfer_halves"),
+            },
             lightweight: p.transactions.lightweight,
             quoted_ms: ms,
             stock_loot: self.world.pack.picker.is_some(),
             floor_claims: prior.map(|q| q.floor_claims.clone()).unwrap_or_default(),
             ..Quote::default()
         };
-        let Some(inv) = &self.world.inventory else {
+        // Catalog mode owns only the three audited DIRECTORY cabinets
+        // (keys < 256). Any other endpoint — storage furniture, corpses,
+        // vehicles, bags, floor — is planned by the storage path, which
+        // also handles floors. Without this branch, every ordinary
+        // container transfer failed in catalog mode.
+        let catalog_only = self.world.inventory.is_some()
+            && r.variant.is_none()
+            && r.legs.iter().all(|leg| {
+                leg.source_bag.is_none()
+                    && leg.dest_bag.is_none()
+                    && leg.source_floor.is_none()
+                    && leg.dest_floor.is_none()
+                    && leg.source_world.is_none()
+                    && leg.dest_world.is_none()
+                    && [leg.from, leg.to].into_iter().flatten().all(|key| key < 256)
+            });
+        let Some(inv) = (if catalog_only {
+            self.world.inventory.as_ref()
+        } else {
+            None
+        }) else {
             if let Some(registry) = r.variant {
                 if seat.is_some() {
                     return None;
@@ -813,8 +883,11 @@ impl Host<'_> {
                     .extend(change.revisions.iter().map(|&(k, v)| Stamp::Issued(k, v)));
                 return Some((q, Commit::Variant(change)));
             }
-            let organizing = self.survival.organizing(id.owner)?;
-            let changes = storage::Changes::prepare(
+            let organizing = match self.survival.organizing(id.owner) {
+                Some(v) => v,
+                None => deny!("organizing"),
+            };
+            let changes = match storage::Changes::prepare(
                 &self.world,
                 p,
                 r,
@@ -823,7 +896,10 @@ impl Host<'_> {
                 &self.fleet,
                 organizing,
                 &mut q,
-            )?;
+            ) {
+                Some(c) => c,
+                None => deny!("changes_prepare"),
+            };
             return Some((q, Commit::Furniture(changes)));
         };
         let mut next = inv.locations.clone();

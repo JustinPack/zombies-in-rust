@@ -37,7 +37,7 @@ pub(super) fn storage_type(name: &[u8]) -> Option<&'static str> {
     TYPES.iter().copied().find(|t| t.as_bytes() == name)
 }
 // Original range from explored through looted, excluding capacity.
-type Storage = Option<(usize, usize, u16, &'static str)>;
+pub(in crate::server) type Storage = Option<(usize, usize, u16, &'static str)>;
 #[derive(Debug, Clone, Copy)]
 pub struct Object {
     pub square: i16,
@@ -64,7 +64,7 @@ impl Object {
             return None;
         }
         let mut cursor = Cursor { bytes, at: self.start + 3 };
-        let (count, kind, storage, _) = cursor.base_with_cold(Some(0))?;
+        let (count, kind, storage, _, _, _) = cursor.base_with_cold(Some(0))?;
         let (at, end, capacity, name) = storage?;
         // Restrict deposits to initially empty single compartments. Unknown
         // occupants can change appliance behavior even before the first move.
@@ -80,7 +80,7 @@ impl Object {
             return None;
         }
         let mut cursor = Cursor { bytes, at: self.start + 3 };
-        let (count, kind, storage, _) = cursor.base_with_cold(Some(index))?;
+        let (count, kind, storage, _, _, _) = cursor.base_with_cold(Some(index))?;
         (cursor.at == self.payload && count == self.containers && kind == self.appliance)
             .then_some(storage?)
     }
@@ -96,7 +96,7 @@ impl Object {
             at: self.start + 3,
         };
         let sprite = super::word(&bytes[c.at..]);
-        let (_, _, _, slot) = c.base()?;
+        let (_, _, _, slot, _, _) = c.base()?;
         (c.at == self.payload).then_some((sprite, slot?))
     }
 }
@@ -134,6 +134,10 @@ pub struct Directory {
     pub drop_surfaces: u64,
     pub level_surfaces: Vec<i16>,
     pub initial_drops: Vec<(u8, u8, usize)>,
+    // Every container of a multi-container object, by (square, slot),
+    // with `None` placeholders preserving the client container index.
+    // `Object.storage` only ever records the single-container case.
+    pub storages: std::collections::BTreeMap<(i16, u8), Vec<Storage>>,
 }
 #[derive(Debug, Clone, Copy)]
 pub(in crate::server) struct Corpse {
@@ -243,17 +247,17 @@ impl Cursor<'_> {
         self.flag()?;
         Some((groups, self.int()?))
     }
-    fn container(&mut self, corpse: bool, cold: bool) -> Option<(u8, Storage)> {
+    fn container(&mut self, corpse: bool, cold: bool) -> Option<(u8, Storage, Vec<u8>)> {
         let length = self.short()?;
-        let name = self.take(length)?;
+        let name: Vec<u8> = self.take(length)?.to_vec();
         let storage = if corpse {
-            match name {
+            match name.as_slice() {
                 b"inventorymale" => Some("inventorymale"),
                 b"inventoryfemale" => Some("inventoryfemale"),
                 _ => None,
             }
         } else if cold {
-            match name {
+            match name.as_slice() {
                 b"fridge" => Some("fridge"),
                 b"freezer" => Some("freezer"),
                 b"stove" => Some("stove"),
@@ -261,9 +265,9 @@ impl Cursor<'_> {
                 _ => None,
             }
         } else {
-            storage_type(name)
+            storage_type(&name)
         };
-        let kind = match name {
+        let kind = match name.as_slice() {
             b"fridge" => 1,
             b"freezer" => 2,
             b"stove" | b"toaster" | b"coffeemaker" => 4,
@@ -282,6 +286,7 @@ impl Cursor<'_> {
                 .filter(|_| (groups <= 128 || self.at - 4 - at <= 65_536)
                     && (1..=500).contains(&capacity))
                 .map(|name| (at, self.at - 4, capacity as u16, name)),
+            name,
         ))
     }
     fn erosion(&mut self) -> Option<()> {
@@ -326,10 +331,10 @@ impl Cursor<'_> {
         }
         Some(())
     }
-    fn base(&mut self) -> Option<(u8, u8, Storage, Option<StorageSprite>)> {
+    fn base(&mut self) -> Option<(u8, u8, Storage, Option<StorageSprite>, Vec<Storage>, Vec<Vec<u8>>)> {
         self.base_with_cold(None)
     }
-    fn base_with_cold(&mut self, cold: Option<u8>) -> Option<(u8, u8, Storage, Option<StorageSprite>)> {
+    fn base_with_cold(&mut self, cold: Option<u8>) -> Option<(u8, u8, Storage, Option<StorageSprite>, Vec<Storage>, Vec<Vec<u8>>)> {
         self.skip(4)?; // sprite
         let h = self.byte()?;
         if h & 128 != 0 || h & 3 == 2 {
@@ -367,7 +372,7 @@ impl Cursor<'_> {
             self.skip(3)?;
         }
         if h & 64 == 0 {
-            return Some((0, 0, None, None));
+            return Some((0, 0, None, None, Vec::new(), Vec::new()));
         }
         let header = self.at;
         let f = self.short()?;
@@ -381,9 +386,17 @@ impl Cursor<'_> {
         let containers = if f & 2 != 0 { self.byte()? } else { 0 };
         let mut appliance = 0;
         let mut storage = None;
+        let mut all_sites = Vec::new();
+        let mut all_names = Vec::new();
         for index in 0..containers {
-            let (kind, site) = self.container(false, cold.is_some())?;
+            let (kind, site, cname) = self.container(false, cold.is_some())?;
+            all_names.push(cname);
             appliance |= kind;
+            // Keep every container, not just the selected one: a
+            // multi-container object previously lost all of its storage
+            // sites, so the client could address compartments the
+            // server never registered.
+            all_sites.push(site);
             if cold.map_or(containers == 1, |selected| selected == index) {
                 storage = site;
             }
@@ -422,7 +435,7 @@ impl Cursor<'_> {
         if f & 8192 != 0 {
             self.string()?;
         }
-        Some((containers, appliance, storage, overlay))
+        Some((containers, appliance, storage, overlay, all_sites, all_names))
     }
     fn device(&mut self) -> Option<()> {
         if self.flag()? {
@@ -700,8 +713,8 @@ impl Cursor<'_> {
                 return None;
             }
             let class = self.byte()?;
-            let (containers, appliance, storage, _) = if matches!(class, 6 | 27) {
-                (0, 0, None, None)
+            let (containers, appliance, storage, _, all_sites, all_names) = if matches!(class, 6 | 27) {
+                (0, 0, None, None, Vec::new(), Vec::new())
             } else {
                 self.base()?
             };
@@ -728,6 +741,14 @@ impl Cursor<'_> {
                     appliance,
                     storage: if class == 0 { storage } else { None },
                 });
+                if class == 0 && all_sites.iter().any(|s| s.is_some()) {
+                    dir.storages.insert((square, slot), all_sites);
+                } else if class == 0 && containers > 0 && all_sites.iter().all(|s| s.is_none()) {
+                    eprintln!(
+                        "Object without storage site: square={square} slot={slot} containers={containers} names={:?}",
+                        all_names.iter().map(|n| String::from_utf8_lossy(n).into_owned()).collect::<Vec<_>>()
+                    );
+                }
             }
         }
         dir.squares.push((square, header, self.at, count));

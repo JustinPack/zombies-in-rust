@@ -222,7 +222,7 @@ pub(super) struct Appliances {
 impl Appliances {
     pub(super) fn open(map: &mut Map, controls: &Controls, now: u64) -> io::Result<Self> {
         let mut a = Self::default();
-        for (tile, o, b) in map.furniture().filter(|(_, o, _)| o.appliance != 0) {
+        for (tile, o, b, _) in map.furniture().filter(|(_, o, _, _)| o.appliance != 0) {
             if a.sites.len() + a.cooling.len() >= MAX {
                 return Err(bad());
             }
