@@ -28,7 +28,19 @@ pub(super) use storage::{Care, Consolidation, Handcraft, Meals, Reading, Storage
 pub(super) mod trade;
 mod transfer;
 mod wire;
-pub(super) use wire::accept_container_request;
+
+// Fallback path when no loot picker is configured. Keep malformed input
+// terminal, but treat well-formed non-actionable requests as stale no-ops.
+pub(super) fn container_outcome(input: &[u8], pos: Position) -> PacketOutcome {
+    match wire::container_request(input, pos) {
+        Ok(Some(_)) => PacketOutcome::Accepted,
+        Ok(None) => PacketOutcome::Stale,
+        Err(reason) => {
+            eprintln!("Refused RequestItemsForContainer: {reason}");
+            PacketOutcome::Malformed
+        }
+    }
+}
 use wire::{Address, TransactionState, player};
 pub(super) use transfer::Transactions;
 use transfer::{Batch, Stamp};
@@ -396,6 +408,46 @@ const DONE: u8 = TransactionState::Done as u8;
 const REJECTED: u8 = TransactionState::Reject as u8;
 fn invalid() -> io::Error {
     io::Error::other("invalid indexed container or item projection")
+}
+
+pub(super) struct WeaponState {
+    pub id: i32,
+    pub condition: u8,
+    pub name: String,
+    pub category: String,
+}
+
+impl WorldHost<'_> {
+    pub(super) fn held_ids(&self, owner: OwnerId) -> [Option<i32>; 2] {
+        match &self.inventory {
+            Some(inventory) => inventory.held(owner),
+            None => materials::held(&self.controls, owner),
+        }
+    }
+    // Resolve the held physical item from the committed hand slot. The
+    // client-reported weapon id is only a lookup key; the condition and
+    // definition come from authoritative inventory state.
+    pub(super) fn held_weapon(&self, owner: OwnerId, id: i32) -> Option<WeaponState> {
+        let group = if let Some(inventory) = &self.inventory {
+            if !inventory.held(owner).contains(&Some(id)) { return None; }
+            let index = inventory
+                .locations
+                .iter()
+                .position(|l| l.owner == Some(owner) && l.id == id)?;
+            &inventory.catalog.items[index].group
+        } else {
+            if !materials::held(&self.controls, owner).contains(&Some(id)) { return None; }
+            self.storage.hand_group(id)
+        };
+        let data = group.get(8..)?;
+        let state = self.pack.items.describe(data)?;
+        Some(WeaponState {
+            id,
+            condition: state.condition,
+            name: state.definition.name.clone(),
+            category: state.definition.category.clone(),
+        })
+    }
 }
 
 pub(super) struct Inventory {

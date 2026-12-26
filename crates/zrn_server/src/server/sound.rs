@@ -199,6 +199,52 @@ fn play_sound_flags(mut b: &[u8]) -> bool {
     b.is_empty()
 }
 
+fn sound_name_str<'a>(b: &mut &'a [u8]) -> Option<&'a str> {
+    let name = std::str::from_utf8(stock::text(b, 256)?).ok()?;
+    valid_sound_name(name).then_some(name)
+}
+fn near_position(pos: Position, x: f32, y: f32, z: i8) -> bool {
+    let (px, py, pz) = pos.tile();
+    x.is_finite() && y.is_finite()
+        && (x.floor() as i32).abs_diff(px) <= 2
+        && (y.floor() as i32).abs_diff(py) <= 2
+        && i32::from(z).abs_diff(pz) <= 1
+}
+fn ranged_xyz(b: &mut &[u8]) -> Option<(f32, f32, i8)> {
+    let r = *b;
+    let (xy, tail) = r.split_at_checked(8)?;
+    let x = f32::from_be_bytes(xy[..4].try_into().ok()?);
+    let y = f32::from_be_bytes(xy[4..].try_into().ok()?);
+    let (&z, tail) = tail.split_first()?;
+    let (rest, tail) = tail.split_at_checked(8)?;
+    if !x.is_finite() || !y.is_finite()
+        || !f32::from_be_bytes(rest[..4].try_into().ok()?).is_finite()
+        || !f32::from_be_bytes(rest[4..].try_into().ok()?).is_finite()
+        || !tail.is_empty()
+    {
+        return None;
+    }
+    *b = &[];
+    Some((x, y, z as i8))
+}
+fn ranged_tail(b: &mut &[u8]) -> Option<(f32, f32, i8, i16)> {
+    let r = *b;
+    let (xy, tail) = r.split_at_checked(8)?;
+    let x = f32::from_be_bytes(xy[..4].try_into().ok()?);
+    let y = f32::from_be_bytes(xy[4..].try_into().ok()?);
+    let (&z, tail) = tail.split_first()?;
+    let (p, tail) = tail.split_at_checked(2)?;
+    let player = i16::from_be_bytes(p.try_into().ok()?);
+    let (rest, tail) = tail.split_at_checked(8)?;
+    if !x.is_finite() || !y.is_finite() { return None; }
+    if !f32::from_be_bytes(rest[..4].try_into().ok()?).is_finite()
+        || !f32::from_be_bytes(rest[4..].try_into().ok()?).is_finite()
+    { return None; }
+    if !tail.is_empty() { return None; }
+    *b = &[];
+    Some((x, y, z as i8, player))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +320,71 @@ impl Host<'_> {
     }
 }
 impl Host<'_> {
+    pub(super) fn ranged_sound(&mut self, i: usize, frame: &[u8], ms: u64) -> PacketOutcome {
+        let Some((id, pos, _)) = self.world.viewer(&self.live[i]) else {
+            return PacketOutcome::Stale;
+        };
+        let kind = frame[2];
+        let mut b = &frame[3..];
+        let (stop, name) = match kind {
+            178 => {
+                let Some(name) = sound_name_str(&mut b) else { return PacketOutcome::Malformed; };
+                let (x, y, z, player) = match ranged_tail(&mut b) {
+                    Some(v) => v,
+                    None => return PacketOutcome::Malformed,
+                };
+                if player != i16::from(id.slot) && player != id.online() { return PacketOutcome::Denied; }
+                if !near_position(pos, x, y, z) { return PacketOutcome::Stale; }
+                (false, name.to_owned())
+            }
+            179 => {
+                let Some((&stop_raw, tail)) = b.split_first() else { return PacketOutcome::Malformed; };
+                if stop_raw > 1 { return PacketOutcome::Malformed; }
+                b = tail;
+                let Some((raw, tail)) = b.split_at_checked(2) else { return PacketOutcome::Malformed; };
+                let player = i16::from_be_bytes(raw.try_into().unwrap());
+                b = tail;
+                if stop_raw == 1 {
+                    let Some((&cancel, tail)) = b.split_first() else { return PacketOutcome::Malformed; };
+                    if cancel > 1 || !tail.is_empty() { return PacketOutcome::Malformed; }
+                    if player != i16::from(id.slot) && player != id.online() { return PacketOutcome::Denied; }
+                    self.live[i].sound_loops.clear();
+                    return PacketOutcome::Accepted;
+                }
+                let Some(name) = sound_name_str(&mut b) else { return PacketOutcome::Malformed; };
+                let (x, y, z) = match ranged_xyz(&mut b) {
+                    Some(v) => v,
+                    None => return PacketOutcome::Malformed,
+                };
+                if player != i16::from(id.slot) && player != id.online() { return PacketOutcome::Denied; }
+                if !near_position(pos, x, y, z) { return PacketOutcome::Stale; }
+                (false, name.to_owned())
+            }
+            _ => return PacketOutcome::Unsupported,
+        };
+        let _ = stop;
+        let budget = &mut self.live[i].sound_until;
+        if *budget > ms.saturating_add(750) { return PacketOutcome::Stale; }
+        *budget = (*budget).max(ms).saturating_add(50);
+        if self.live[i].sound_loops.len() >= 16 && !self.live[i].sound_loops.contains(&name) {
+            return PacketOutcome::Stale;
+        }
+        if kind == 179 { self.live[i].sound_loops.insert(name); }
+        let [sx, sy, _] = pos.center();
+        self.population.hear_world(pos.tile(), 40, 100, 0., false, ms);
+        for (j, peer) in self.live.iter_mut().enumerate() {
+            if j == i || peer.active().is_none() || peer.out.len() >= MAX_NOTIFICATIONS / 2 {
+                continue;
+            }
+            if let Some((_, listener, _)) = self.world.viewer(peer) {
+                let [lx, ly, _] = listener.center();
+                if (lx - sx).abs() <= 40. && (ly - sy).abs() <= 40. {
+                    peer.notify(frame.to_vec());
+                }
+            }
+        }
+        PacketOutcome::Accepted
+    }
     pub(super) fn sound(&mut self, i: usize, frame: &[u8], ms: u64) -> bool {
         let Some((id, pos, _)) = self.world.viewer(&self.live[i]) else {
             return false;

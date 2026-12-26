@@ -50,6 +50,19 @@ impl Exertion {
         interval.action.calories = 3.;
         interval
     }
+    // Authoritative melee swing: a short bounded interval derived from
+    // committed weapon condition, never from client-reported animation.
+    pub(super) fn combat(end: u64, condition: u8) -> Self {
+        Self {
+            start: end.saturating_sub(120),
+            end,
+            action: Action {
+                heat: if condition <= 2 { 1.2 } else { 0.7 },
+                calories: 1.5,
+                ..Action::default()
+            },
+        }
+    }
     pub(in crate::server) fn literature(start: u64, duration: u64, calories: f32) -> Self {
         Self {
             start,
@@ -139,6 +152,11 @@ impl Schedule {
     }
     pub(super) fn clear(&mut self) {
         self.intervals.clear();
+    }
+    pub(super) fn record(&mut self, work: Exertion) {
+        if work.start < work.end && self.intervals.len() < 128 {
+            self.intervals.push(work);
+        }
     }
     pub(super) fn cursor(&self, start: u64) -> Cursor<'_> {
         Cursor {

@@ -56,7 +56,7 @@
 
 use crate::player::{FrameError, MovementCorrection, MovementOutcome, MovementPolicy, apply_frame};
 use crate::session::{PeerAddr, SessionId, SessionServer};
-use crate::world::{EntityHandle, World};
+use crate::world::{EntityHandle, StepBlock, World};
 use std::collections::VecDeque;
 
 /// Cooldown after an acceptance, in injected monotonic milliseconds
@@ -372,6 +372,7 @@ pub enum MovementStatus {
     },
     Blocked {
         authoritative: (i32, i32, i32),
+        reason: StepBlock,
     },
 }
 
@@ -383,8 +384,9 @@ impl MovementStatus {
                 from: *from,
                 to: *to,
             },
-            MovementOutcome::Blocked { authoritative, .. } => Self::Blocked {
+            MovementOutcome::Blocked { authoritative, reason, .. } => Self::Blocked {
                 authoritative: *authoritative,
+                reason: *reason,
             },
         }
     }
@@ -537,6 +539,7 @@ fn process(
         MovementOutcome::Blocked {
             authoritative,
             correction,
+            ..
         } => {
             // Cooldown first — without allocating egress state.
             if sessions

@@ -511,9 +511,9 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct Host { left: Vec<Connection> }
+    struct Host { left: Vec<Connection>, joined: Vec<Connection> }
     impl Protocol for Host {
-        fn joined(&mut self, _: Connection) {}
+        fn joined(&mut self, link: Connection) { self.joined.push(link); }
         fn left(&mut self, link: Connection) { self.left.push(link); }
         fn frame(&mut self, _: Connection, _: &[u8], _: u64) -> io::Result<()> { Ok(()) }
         fn advance(&mut self, _: u64) -> io::Result<()> { Ok(()) }
@@ -522,6 +522,42 @@ mod tests {
     }
     fn link(port: u16, generation: u64) -> Connection {
         Connection { addr: (Ipv4Addr::LOCALHOST, port).into(), generation }
+    }
+
+    fn connected(addr: SocketAddr, guid: Option<u64>) -> TransportEvent {
+        TransportEvent::ConnectedFrames {
+            addr, client_guid: guid, frames: Vec::new(), frame_count: 0,
+            receipts: Default::default(),
+        }
+    }
+
+    #[test]
+    fn reconnect_replaces_generation_even_with_same_guid_and_address() {
+        let addr = link(12345, 1).addr;
+        let mut owner = Owner::default();
+        let mut host = Host::default();
+        owner.event(&mut host, connected(addr, Some(7)), 0).unwrap();
+        let old = host.joined[0];
+        owner.event(&mut host, connected(addr, Some(7)), 10).unwrap();
+        assert_eq!(host.left, [old]);
+        assert_eq!(host.joined.len(), 2);
+        assert_ne!(old, host.joined[1]);
+        assert_eq!(owner.live.len(), 1);
+        assert_eq!(owner.live[0].link, host.joined[1]);
+    }
+
+    #[test]
+    fn control_only_event_refreshes_existing_lease_without_creating_one() {
+        let addr = link(12345, 1).addr;
+        let mut owner = Owner::default();
+        let mut host = Host::default();
+        owner.event(&mut host, connected(addr, None), 0).unwrap();
+        assert!(owner.live.is_empty());
+        owner.event(&mut host, connected(addr, Some(7)), 0).unwrap();
+        owner.event(&mut host, connected(addr, None), IDLE_MS - 1).unwrap();
+        owner.expire(&mut host, IDLE_MS, None, |_| panic!("live lease expired"));
+        assert!(host.left.is_empty());
+        assert_eq!(host.joined.len(), 1);
     }
 
     #[test]

@@ -76,6 +76,12 @@ impl Book {
             .ok_or_else(||io::Error::other("invalid non-PvP zone image"))?;
         Ok(Self{checkpoint,zones:Arc::new(zones),dirty:false})
     }
+    pub(super) fn contains(&self, tile: (i32, i32, i32)) -> bool {
+        self.zones.entries.iter().any(|z| {
+            tile.0 >= z.bounds[0] && tile.0 < z.bounds[2]
+                && tile.1 >= z.bounds[1] && tile.1 < z.bounds[3]
+        })
+    }
     pub(super) fn project_zones(&self,lua:&mlua::Lua,api:&mlua::Table)->mlua::Result<()> {
         let list=lua.create_table()?;
         for (i,row) in self.zones.entries.iter().enumerate() {

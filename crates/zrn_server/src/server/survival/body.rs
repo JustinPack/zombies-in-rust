@@ -665,6 +665,23 @@ impl Layout {
         }
         changed
     }
+    // Barefoot glass cut: reduce the two feet parts in the committed body
+    // and project the same image. Callers stage persistence before publish.
+    pub(super) fn glass_wound(&self, body: &mut [u8], v: &mut Vitals) -> bool {
+        let mut changed = false;
+        for index in [PARTS - 2, PARTS - 1] {
+            let old = v.health[index];
+            let next = (old - 4.0).max(0.0);
+            if next != old {
+                v.health[index] = next;
+                changed = true;
+            }
+        }
+        if changed {
+            self.project(body, v);
+        }
+        changed
+    }
     pub(super) fn stats_frame(&self, b: &[u8], online: i16) -> Vec<u8> {
         let mut out = crate::server::network_frame::PacketKind::PlayerStats.start_packet();
         out.extend(online.to_be_bytes());

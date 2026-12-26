@@ -265,6 +265,38 @@ impl fmt::Display for StepError {
     }
 }
 
+/// Structured movement diagnostic. Preserves the exact blocked edge/policy
+/// without relaxing diagonal (both cardinal paths) or stair checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepBlock {
+    NotLive,
+    NoTerrain { at: (i32, i32, i32) },
+    Overflow,
+    ClosedEdge { from: (i32, i32, i32), dir: Direction },
+    ObstructedStair { from: (i32, i32, i32), to: (i32, i32, i32) },
+    ClosedGate { from: (i32, i32, i32), dir: Direction },
+    DiagonalPathsDiverge { at: (i32, i32, i32), delta: (i32, i32) },
+    Excluded { at: (i32, i32, i32), delta: (i32, i32) },
+    ChunkNotDelivered { at: (i32, i32, i32) },
+    HeightMismatch { tile: (i32, i32, i32) },
+    LongRouteStairs { at: (i32, i32, i32) },
+    SillBlocked { at: (i32, i32, i32) },
+    InvalidDistance { dx: i32, dy: i32 },
+}
+impl fmt::Display for StepBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+fn block_of(from: (i32, i32, i32), dir: Direction, err: StepError) -> StepBlock {
+    match err {
+        StepError::NotLive => StepBlock::NotLive,
+        StepError::NoTerrain { at } => StepBlock::NoTerrain { at },
+        StepError::Overflow => StepBlock::Overflow,
+        StepError::ClosedEdge { .. } => StepBlock::ClosedEdge { from, dir },
+    }
+}
+
 /// Synthetic tile ground truth for spatial steps. Tiles are keyed
 /// `(x, y, z)` — terrain is floor-specific — and each tile stores four
 /// cardinal *edge* states (existence is separate from crossing): a step
@@ -642,9 +674,23 @@ impl World {
         Ok((nx, ny, z))
     }
 
+    fn stock_target_block(&self, from: (i32, i32, i32), dir: Direction) -> Result<(i32, i32, i32), StepBlock> {
+        if let Some(to) = self.stair_transition(from, dir) {
+            if self.obstructed(from, to) {
+                return Err(StepBlock::ObstructedStair { from, to });
+            }
+            if self.gate_on(from, dir).is_some() {
+                return Err(StepBlock::ClosedGate { from, dir });
+            }
+            return Ok(to);
+        }
+        self.cardinal_target(from, dir)
+            .map_err(|err| block_of(from, dir, err))
+    }
+
     /// One reported leg: a diagonal requires BOTH possible cardinal
     /// traversals. Never mutate an intermediate tile while checking a path.
-    fn checked_leg(&self, at: (i32, i32, i32), delta: (i32, i32)) -> Option<(i32, i32, i32)> {
+    fn checked_leg(&self, at: (i32, i32, i32), delta: (i32, i32)) -> Result<(i32, i32, i32), StepBlock> {
         let horizontal = if delta.0 > 0 {
             Direction::East
         } else {
@@ -655,15 +701,20 @@ impl World {
         } else {
             Direction::North
         };
-        let step = |pos, dir| self.cardinal_target(pos, dir).ok();
         match delta {
-            (0, 0) => Some(at),
-            (0, _) => self.stock_target(at, vertical),
-            (_, 0) => self.stock_target(at, horizontal),
+            (0, 0) => Ok(at),
+            (0, _) => self.stock_target_block(at, vertical),
+            (_, 0) => self.stock_target_block(at, horizontal),
             _ => {
-                let xy = step(step(at, horizontal)?, vertical)?;
-                let yx = step(step(at, vertical)?, horizontal)?;
-                (xy == yx).then_some(xy)
+                let xy = self.stock_target_block(
+                    self.stock_target_block(at, horizontal)?,
+                    vertical,
+                )?;
+                let yx = self.stock_target_block(
+                    self.stock_target_block(at, vertical)?,
+                    horizontal,
+                )?;
+                (xy == yx).then_some(xy).ok_or(StepBlock::DiagonalPathsDiverge { at, delta })
             }
         }
     }
@@ -687,8 +738,8 @@ impl World {
         [(first, second), (second, first)]
             .into_iter()
             .any(|(p, q)| {
-                self.checked_leg(a, p).is_some_and(|m| {
-                    m.2 == a.2 && !self.on_stairs(m) && self.checked_leg(m, q) == Some(b)
+                self.checked_leg(a, p).ok().is_some_and(|m| {
+                    m.2 == a.2 && !self.on_stairs(m) && self.checked_leg(m, q).ok() == Some(b)
                 })
             })
     }
@@ -705,16 +756,31 @@ impl World {
         received: &[Option<(i32, i32)>; WALK_CHUNKS],
         excluded: u128,
     ) -> Option<EntityRecord> {
+        self.step_window_detailed(handle, dx, dy, sample, received, excluded).ok()
+    }
+
+    /// Instrumented walking-window trace returning the exact blocked edge or
+    /// policy. Diagonal legs still require BOTH cardinal paths; no check is
+    /// relaxed to suppress a correction.
+    pub fn step_window_detailed(
+        &mut self,
+        handle: EntityHandle,
+        dx: i32,
+        dy: i32,
+        sample: [f32; 3],
+        received: &[Option<(i32, i32)>; WALK_CHUNKS],
+        excluded: u128,
+    ) -> Result<EntityRecord, StepBlock> {
         let count = dx.unsigned_abs().max(dy.unsigned_abs());
         if count == 0 || count > WALK_RADIUS as u32 {
-            return None;
+            return Err(StepBlock::InvalidDistance { dx, dy });
         }
         let steps = count as i32;
-        let at = self.entities.get(handle)?.tile;
+        let at = self.entities.get(handle).map(|r| r.tile).ok_or(StepBlock::NotLive)?;
         let delivered = |(x, y, _): Tile| {
             received.contains(&Some((x.div_euclid(8), y.div_euclid(8))))
         };
-        let route = |bias: i32| {
+        let route = |bias: i32| -> Result<(i32, i32, i32), StepBlock> {
             let mut current = at;
             let mut previous = (0, 0);
             let mut all_delivered = delivered(at);
@@ -723,10 +789,10 @@ impl World {
             for n in 1..=steps {
                 let offset = |d: i32| d.signum() * ((n * d.abs() + bias) / steps);
                 let (x, y) = (offset(dx), offset(dy));
-                if excluded & walk_bit(x, y) != 0 {
-                    return None;
-                }
                 let leg = (x - previous.0, y - previous.1);
+                if excluded & walk_bit(x, y) != 0 {
+                    return Err(StepBlock::Excluded { at: current, delta: leg });
+                }
                 previous = (x, y);
                 // checked_leg requires both cardinal paths for every diagonal.
                 current = self.checked_leg(current, leg)?;
@@ -735,22 +801,28 @@ impl World {
                 elevated |= current.2 != 0 || on_stairs;
                 // A longer report must not bypass intermediate stair heights.
                 if steps > 2 && (current.2 != at.2 || on_stairs) {
-                    return None;
+                    return Err(StepBlock::LongRouteStairs { at: current });
                 }
             }
             if (steps > 2 || elevated) && !all_delivered {
-                return None;
+                return Err(StepBlock::ChunkNotDelivered { at: current });
             }
-            self.matches_height(current, sample).then_some(current)
+            if !self.matches_height(current, sample) {
+                return Err(StepBlock::HeightMismatch { tile: current });
+            }
+            Ok(current)
         };
-        let target = route(steps / 2).or_else(|| {
-            if steps % 2 == 0 && dx != 0 && dy != 0 && dx.abs() != dy.abs() {
-                route(steps / 2 - 1)
-            } else {
-                None
+        let target = match route(steps / 2) {
+            Ok(t) => t,
+            Err(first) => {
+                if steps % 2 == 0 && dx != 0 && dy != 0 && dx.abs() != dy.abs() {
+                    route(steps / 2 - 1).map_err(|_| first)?
+                } else {
+                    return Err(first);
+                }
             }
-        })?;
-        Some(self.commit_step(handle, target))
+        };
+        Ok(self.commit_step(handle, target))
     }
 
     /// A completed climb is one directed edge, never a gate. Its caller has
@@ -1339,5 +1411,57 @@ impl World {
 
     pub fn despawned_total(&self) -> u64 {
         self.despawned_total
+    }
+}
+
+#[cfg(test)]
+mod movement_diagnostics {
+    use super::*;
+
+    fn square() -> (World, EntityHandle) {
+        let mut w = World::new();
+        for x in 0..=1 {
+            for y in 0..=1 { w.declare_tile(x, y, 0); }
+        }
+        let h = w.spawn(EntityKind::Player, (0, 0, 0)).unwrap();
+        (w, h)
+    }
+
+    #[test]
+    fn diagonal_requires_both_cardinal_paths() {
+        let (mut w, h) = square();
+        for (x, y, dir) in [
+            (0, 0, Direction::East), (0, 0, Direction::South),
+            (1, 0, Direction::South), (0, 1, Direction::East),
+        ] { w.set_edge_open(x, y, 0, dir, true); }
+        let received = [Some((0, 0)); WALK_CHUNKS];
+        assert!(w.step_window_detailed(h, 1, 1, [1.5, 1.5, 0.0], &received, 0).is_ok());
+        // Reset the entity and close one of the two paths.
+        w.publish_replacement(h, (0, 0, 0));
+        w.set_edge_open(1, 0, 0, Direction::South, false);
+        assert!(w.step_window(h, 1, 1, [1.5, 1.5, 0.0], &received, 0).is_none());
+        assert!(matches!(
+            w.step_window_detailed(h, 1, 1, [1.5, 1.5, 0.0], &received, 0),
+            Err(StepBlock::ClosedEdge { from: (1, 0, 0), .. })
+        ));
+    }
+
+    #[test]
+    fn excluded_edge_and_height_mismatch_are_reported() {
+        let (mut w, h) = square();
+        for (x, y, dir) in [
+            (0, 0, Direction::East), (0, 0, Direction::South),
+            (1, 0, Direction::South), (0, 1, Direction::East),
+        ] { w.set_edge_open(x, y, 0, dir, true); }
+        let received = [Some((0, 0)); WALK_CHUNKS];
+        let excluded = walk_bit(1, 1);
+        assert!(matches!(
+            w.step_window_detailed(h, 1, 1, [1.5, 1.5, 0.0], &received, excluded),
+            Err(StepBlock::Excluded { .. })
+        ));
+        assert!(matches!(
+            w.step_window_detailed(h, 1, 1, [1.5, 1.5, 0.25], &received, 0),
+            Err(StepBlock::HeightMismatch { .. })
+        ));
     }
 }

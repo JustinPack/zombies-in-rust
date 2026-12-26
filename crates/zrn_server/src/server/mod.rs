@@ -19,9 +19,11 @@ mod userlog;
 mod tickets;
 mod factions;
 mod chat;
+mod foraging;
 mod wave;
 mod climate;
 mod climb;
+mod combat;
 mod clock;
 mod controls;
 mod curtains;
@@ -30,6 +32,7 @@ mod fleet;
 mod inventory;
 mod lamps;
 mod lights;
+mod fishing;
 mod loading;
 mod lua;
 mod population;
@@ -41,6 +44,7 @@ mod residency;
 mod settings;
 mod shared_map;
 mod visited;
+mod safety;
 mod sound;
 mod preparation;
 mod starter;
@@ -48,6 +52,7 @@ mod strings;
 mod stock;
 mod survival;
 mod terrain;
+mod visuals;
 
 pub use administration::{AccountInfo, CharacterInfo};
 use crate::application::{Admission, Application, EmptyWorldPolicy, OwnerId};
@@ -70,6 +75,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use stock::{Assets, Position, StockProfile};
+use network_frame::{PacketKind, PacketOutcome};
 use terrain::{Downloads, Map};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
@@ -310,6 +316,10 @@ struct Peer {
     long_moves: u64,
     refused: bool,
     overflow: bool,
+    safety: safety::State,
+    forage: foraging::State,
+    fishing: fishing::State,
+    sound_loops: std::collections::BTreeSet<String>,
 }
 const MAX_NOTIFICATIONS: usize = 256;
 impl Peer {
@@ -378,6 +388,10 @@ impl Peer {
             long_moves: 0,
             refused: false,
             overflow: false,
+            safety: safety::State::default(),
+            forage: foraging::State::default(),
+            fishing: fishing::State::default(),
+            sound_loops: Default::default(),
         }
     }
     fn stage_profile<'a>(
@@ -944,12 +958,12 @@ impl Host<'_> {
         peer.notify(reply);
         true
     }
-    fn dispatch(&mut self, i: usize, frame: &[u8], ms: u64) -> io::Result<bool> {
-        if let [134,0,116,b @ ..]=frame {return Ok(self.answer_ping(i,b,ms))}
-        if frame==[0x86,0,2] {return Ok(self.request_loading(i,ms))}
-        if frame.len()==11 && frame.starts_with(&[0x86,0,3]) {return Ok(self.finish_loading(i,ms))}
+    fn dispatch(&mut self, i: usize, frame: &[u8], ms: u64) -> io::Result<PacketOutcome> {
+        if let [134,0,116,b @ ..]=frame {return Ok(PacketOutcome::from_strict(self.answer_ping(i,b,ms)))}
+        if frame==[0x86,0,2] {return Ok(PacketOutcome::from_valid(self.request_loading(i,ms)))}
+        if frame.len()==11 && frame.starts_with(&[0x86,0,3]) {return Ok(PacketOutcome::from_valid(self.finish_loading(i,ms)))}
         if let [134, 0, 119, kind, data @ ..] = frame {
-            return self.map_request(i, *kind, data, ms);
+            return self.map_request(i, *kind, data, ms).map(PacketOutcome::from_valid);
         }
         let p = &self.live[i];
         if p.done
@@ -959,7 +973,7 @@ impl Host<'_> {
             && p.out.len() < 32
         {
             self.scoreboard(i);
-            return Ok(true);
+            return Ok(PacketOutcome::Accepted);
         }
         let before = self.world.viewer(p);
         if let (Some((me, center, width)), &[0x86, 0, 15, hi, lo]) = (before, frame) {
@@ -983,30 +997,54 @@ impl Host<'_> {
                     self.live[i].notify(image);
                 }
             }
-            return Ok(true);
+            return Ok(PacketOutcome::Accepted);
         }
         if before.is_some() {
             match frame {
-                [134,0,209,body @ ..]=>return Ok(self.receive_perk_levels(i,body,ms)),
-                [134,0,213,body @ ..]=>return Ok(self.receive_text_color(i,body,ms)),
-                [134,0,217,body @ ..]=>return Ok(self.receive_fish_splash(i,body,ms)),
+                [134,0,209,body @ ..]=>return Ok(PacketOutcome::from_strict(self.receive_perk_levels(i,body,ms))),
+                [134,0,213,body @ ..]=>return Ok(PacketOutcome::from_strict(self.receive_text_color(i,body,ms))),
+                [134,0,217,body @ ..]=>return Ok(PacketOutcome::from_strict(self.receive_fish_splash(i,body,ms))),
                 _=>(),
             }
         }
+        if let Some(body) = PacketKind::PlayerHit.body(frame) {
+            return self.player_hit(i, body, ms);
+        }
+        if let [134, 0, 16, body @ ..] = frame {
+            return self.human_visual(i, body, ms);
+        }
+        if let [134, 0, 18, body @ ..] = frame {
+            return self.sync_visuals(i, body, ms);
+        }
+        if let [134, 0, 23, body @ ..] = frame {
+            return self.change_safety(i, body, ms);
+        }
+        if let Some(body) = PacketKind::ForageItemFound.body(frame) {
+            return self.forage_found(i, body, ms);
+        }
+        if let Some(body) = PacketKind::FishingAction.body(frame) {
+            return self.fishing_action(i, body, ms);
+        }
+        if let Some(body) = PacketKind::PlayerEmptyShot.body(frame) {
+            return self.player_empty_shot(i, body, ms);
+        }
+        if let Some(body) = PacketKind::PlayerSteppedOnGlass.body(frame) {
+            return self.stepped_on_glass(i, body, ms);
+        }
         if let [134, 0, 173, body @ ..] = frame {
-            return Ok(self.live[i].attack_collision_report(body));
+            return Ok(PacketOutcome::from_strict(self.live[i].attack_collision_report(body)));
         }
         if let [134, 0, kind @ (46 | 47 | 51), b @ ..] = frame {
-            return Ok(self.zombie_packet(i, *kind, b, ms));
+            return Ok(PacketOutcome::from_strict(self.zombie_packet(i, *kind, b, ms)));
         }
         if let [134, 0, 87, body @ ..] = frame {
             let Some((id, pos, _)) = before else {
-                return Ok(false);
+                return Ok(PacketOutcome::Denied);
             };
             match climb::state_near(body, id.online(), pos) {
                 None => {
                     eprintln!("Refused StatePacket: invalid envelope or player binding");
-                    return Ok(false);
+                    return Ok(PacketOutcome::Malformed);
                 }
                 Some(false) => {
                     // A delayed state cannot move the player, wake them, or start a climb.
@@ -1016,32 +1054,32 @@ impl Host<'_> {
                         eprintln!("Ignored StatePacket outside the accepted position range");
                     }
                     peer.stale_states += 1;
-                    return Ok(true);
+                    return Ok(PacketOutcome::Accepted);
                 }
                 Some(true) => (),
             }
             if self.exercise_state(i, body) {
-                return Ok(true);
+                return Ok(PacketOutcome::Accepted);
             }
             if let Some(result) = self.rest_request(i, frame, ms)? {
-                return Ok(result);
+                return Ok(PacketOutcome::from_strict(result));
             }
             let peer = &mut self.live[i];
             if peer.out.len() > MAX_NOTIFICATIONS {
-                return Ok(false);
+                return Ok(PacketOutcome::Stale);
             }
             climb::Climb::begin(peer, &self.world.doors, body, pos, ms);
             if peer.climb.is_some() {
                 peer.cancel_action(true);
             }
-            return Ok(true);
+            return Ok(PacketOutcome::Accepted);
         }
         if before.is_some()
             && matches!(frame, [134, 0, 121 | 122, ..])
             && self.workout_request(i, frame, ms)?
         {
             self.live[i].cancel_cargo_door(true);
-            return Ok(true);
+            return Ok(PacketOutcome::Accepted);
         }
         // Ordinary client log notifications must not interrupt an ongoing workout.
         let client_command = stock::command_route(frame);
@@ -1052,35 +1090,35 @@ impl Host<'_> {
             self.live[i].cancel_workout(true);
         }
         if before.is_some() && let Some(result) = self.rest_request(i, frame, ms)? {
-            return Ok(result);
+            return Ok(PacketOutcome::from_strict(result));
         }
         if before.is_some() && matches!(frame, [134, 0, 121 | 122, ..])
             && self.cargo_door_request(i, frame, ms)
         {
-            return Ok(true);
+            return Ok(PacketOutcome::Accepted);
         }
         if matches!(frame, [134, 0, 19 | 81..=83 | 120, ..] | [134, 0, 122 | 123, _, 1, ..]) {
             self.live[i].cancel_cargo_door(true);
         }
         if let [134, 0, kind @ (68 | 78 | 79 | 81..=83), b @ ..] = frame {
-            return Ok(self.vehicle(i, *kind, b, ms));
+            return Ok(PacketOutcome::from_strict(self.vehicle(i, *kind, b, ms)));
         }
         if matches!(frame, [134, 0, 13 | 14 | 122 | 123, ..])
             && self.fleet.occupied(self.live[i].link).is_some()
         {
             // Packet 120 checks each endpoint against the passenger lease.
             // Movement and on-foot timed actions remain unavailable here.
-            return Ok(true);
+            return Ok(PacketOutcome::Accepted);
         }
         if before.is_some() && self.world.inventory.is_none() && self.world.pack.items.radios.is_some() {
             if let [134, 1, 36, input @ ..] = frame {
-                return Ok(self.spoken_wave(i, input, ms));
+                return Ok(PacketOutcome::from_strict(self.spoken_wave(i, input, ms)));
             }
             if let [134, 1, 39, input @ ..] = frame {
-                return self.radio_device(i, input, ms);
+                return self.radio_device(i, input, ms).map(PacketOutcome::from_strict);
             }
             if let [134, 0, 210, input @ ..] = frame {
-                return Ok(self.radio_frequencies(i, input, ms));
+                return Ok(PacketOutcome::from_strict(self.radio_frequencies(i, input, ms)));
             }
         }
         if let [134, 0, 134, input @ ..] = frame
@@ -1093,52 +1131,52 @@ impl Host<'_> {
             && self.world.pack.picker.as_ref().is_some_and(|v| v.has_overlays())
             && before.is_some()
         {
-            return Ok(self.world.storage.correct_overlay(&mut self.live[i], &self.world, input));
+            return Ok(PacketOutcome::from_strict(self.world.storage.correct_overlay(&mut self.live[i], &self.world, input)));
         }
         if let [134, 0, 140, input @ ..] = frame {
-            return self.player_alarm(i, input, ms);
+            return self.player_alarm(i, input, ms).map(PacketOutcome::from_strict);
         }
         if let [134, 0, 141, input @ ..] = frame {
-            return self.world_alarm(i, input, ms);
+            return self.world_alarm(i, input, ms).map(PacketOutcome::from_strict);
         }
         if let [134, 0, 142, input @ ..] = frame {
-            return self.extended_placement(i, input, ms);
+            return self.extended_placement(i, input, ms).map(PacketOutcome::from_strict);
         }
         if let [134, 0, 143, input @ ..] = frame {
-            return self.activate_item(i, input, ms);
+            return self.activate_item(i, input, ms).map(PacketOutcome::from_strict);
         }
         if let [134, 0, 136, input @ ..] = frame {
-            return Ok(self.correct_stats(i, input, ms));
+            return Ok(PacketOutcome::from_strict(self.correct_stats(i, input, ms)));
         }
         if let [134, 0, 90, input @ ..] = frame {
-            return Ok(self.correct_meal(i, input, ms));
+            return Ok(PacketOutcome::from_strict(self.correct_meal(i, input, ms)));
         }
         if matches!(frame, [134, 0, 121 | 122, ..]) && self.treatment_request(i, frame, ms)? {
-            return Ok(true);
+            return Ok(PacketOutcome::Accepted);
         }
         if matches!(frame, [134, 0, 19 | 120, ..] | [134, 0, 122 | 123, _, 1, ..]) {
             self.live[i].cancel_treatment(true);
         }
         if matches!(frame, [134, 0, 121 | 122, ..]) && self.handcraft_request(i, frame, ms)? {
-            return Ok(true);
+            return Ok(PacketOutcome::Accepted);
         }
         if matches!(frame, [134, 0, 19 | 120, ..] | [134, 0, 122 | 123, _, 1, ..]) {
             self.live[i].cancel_handcraft(true);
         }
         if matches!(frame, [134, 0, 121 | 122, ..]) && self.reading_request(i, frame, ms)? {
-            return Ok(true);
+            return Ok(PacketOutcome::Accepted);
         }
         if matches!(frame, [134, 0, 19 | 120, ..] | [134, 0, 122 | 123, _, 1, ..]) {
             self.live[i].cancel_reading(true);
         }
         if matches!(frame, [134, 0, 121 | 122, ..]) && self.consolidation_request(i, frame, ms)? {
-            return Ok(true);
+            return Ok(PacketOutcome::Accepted);
         }
         if matches!(frame, [134, 0, 19 | 120, ..] | [134, 0, 122 | 123, _, 1, ..]) {
             self.live[i].cancel_consolidation(true);
         }
         if matches!(frame, [134, 0, 121 | 122, ..]) && self.meal_request(i, frame, ms)? {
-            return Ok(true);
+            return Ok(PacketOutcome::Accepted);
         }
         if matches!(frame, [134, 0, 120, ..] | [134, 0, 122 | 123, _, 1, ..]) {
             self.live[i].cancel_meal(true);
@@ -1146,86 +1184,91 @@ impl Host<'_> {
         if matches!(frame, [134, 0, 17 | 121 | 122, ..])
             && let Some(result) = self.clothing_request(i, frame, ms)
         {
-            return Ok(result);
+            return Ok(PacketOutcome::from_strict(result));
         }
         if matches!(frame, [134, 0, 19 | 120 | 122 | 123, ..]) {
             self.live[i].cancel_clothing();
         }
-        if let [134,0,118,request @ ..]=frame {return Ok(self.map_details(i,request,ms))}
-        if self.lighting_command(i,frame,ms)? {return Ok(true)}
+        if let [134,0,118,request @ ..]=frame {return Ok(PacketOutcome::from_strict(self.map_details(i,request,ms)))}
+        if self.lighting_command(i,frame,ms)? {return Ok(PacketOutcome::Accepted)}
         if let Some(result) = self.script_packet(i, frame, ms) {
-            return Ok(result);
+            return Ok(PacketOutcome::from_strict(result));
         }
         if let [134,1,11,body @ ..]=frame {
-            return self.war_request(i,body,ms);
+            return self.war_request(i,body,ms).map(PacketOutcome::from_strict);
         }
         if let [134,1,kind @ 23..=30,body @ ..]=frame {
-            return self.safehouse_packet(i,256+u16::from(*kind),body,ms);
+            return self.safehouse_packet(i,256+u16::from(*kind),body,ms).map(PacketOutcome::from_strict);
         }
         if let [134,0,255,body @ ..]=frame {
-            return self.ticket_packet(i,255,body,ms);
+            return self.ticket_packet(i,255,body,ms).map(PacketOutcome::from_strict);
         }
         if let [134,1,kind @ 0..=2,body @ ..]=frame {
-            return self.ticket_packet(i,256+u16::from(*kind),body,ms);
+            return self.ticket_packet(i,256+u16::from(*kind),body,ms).map(PacketOutcome::from_strict);
         }
         if let [134,0,kind @ (245..=252 | 254),body @ ..]=frame {
-            return self.faction_packet(i,*kind,body,ms);
+            return self.faction_packet(i,*kind,body,ms).map(PacketOutcome::from_strict);
         }
         let p = &self.live[i];
         if matches!(frame, [0x86, 0, 177 | 180 | 183 | 184, ..]) {
-            return Ok(self.sound(i, frame, ms));
+            return Ok(PacketOutcome::from_strict(self.sound(i, frame, ms)));
+        }
+        if PacketKind::RangedWeaponSound.body(frame).is_some()
+            || PacketKind::LoopedRangedWeaponSound.body(frame).is_some() {
+            return Ok(self.ranged_sound(i, frame, ms));
         }
         if let [0x86, 1, kind @ (16 | 18), b @ ..] = frame {
-            return Ok(self.chat(i, *kind, b, ms));
+            return Ok(PacketOutcome::from_strict(self.chat(i, *kind, b, ms)));
         }
         if matches!(frame, [0x86, 0, 24 | 35..=37, ..]) {
-            return Ok(self.medical(i, frame, ms));
+            return Ok(PacketOutcome::from_strict(self.medical(i, frame, ms)));
         }
         if let [0x86, 0, 91, b @ ..] = frame {
-            return self.drink(i, b, ms);
+            return self.drink(i, b, ms).map(PacketOutcome::from_strict);
         }
         if let [0x86, 1, kind @ 5..=10, b @ ..] = frame {
-            return self.trade_packet(i, *kind, b, ms);
+            return self.trade_packet(i, *kind, b, ms).map(PacketOutcome::from_strict);
         }
         // Packet 198 is shared. Short login logs must reach the active-player handler.
         if client_command == Some(("stove", "setOvenParamsAndToggle")) && frame.len() <= 256 {
-            return self.stove(i, frame);
+            return self.stove(i, frame).map(PacketOutcome::from_strict);
         }
         if frame.starts_with(&[0x86, 0, 214]) {
-            return self.sync_lamp(i, frame);
+            return self.sync_lamp(i, frame).map(PacketOutcome::from_strict);
         }
         if frame.starts_with(&[0x86, 0, 197]) {
             return match frame.len() {
-                18 => self.sync_curtain(i, frame),
-                26 => self.stove(i, frame),
-                28 => self.sync_generator(i, frame),
-                27 | 30 | 31..=127 => self.sync_door(i, frame),
-                _ => Ok(false),
+                18 => self.sync_curtain(i, frame).map(PacketOutcome::from_strict),
+                26 => self.stove(i, frame).map(PacketOutcome::from_strict),
+                28 => self.sync_generator(i, frame).map(PacketOutcome::from_strict),
+                27 | 30 | 31..=127 => self.sync_door(i, frame).map(PacketOutcome::from_strict),
+                _ => Ok(PacketOutcome::Denied),
             };
         }
         if let [0x86, 0, 149, b @ ..] = frame {
-            return self.item_fields(i, b, ms);
+            return self.item_fields(i, b, ms).map(PacketOutcome::from_strict);
         }
         if let [0x86, 0, 19, b @ ..] = frame {
-            return self.equip(i, b);
+            return self.equip(i, b).map(PacketOutcome::from_valid);
         }
         if let [0x86, 0, 33, b @ ..] = frame {
-            return self.drop_held_items(i, b, ms);
+            return self.drop_held_items(i, b, ms).map(PacketOutcome::from_valid);
         }
         // LuaTimedActionNew.stop sends GeneralAction.Reject, not a
         // second request. Never interpret a 121 payload as an action.
         if let [0x86, 0, 121, _, 0, 0, 0] | [0x86, 0, 122 | 123, ..] = frame {
-            return Ok(self.timed_action(i, frame[2], &frame[3..], ms));
+            return Ok(PacketOutcome::from_strict(self.timed_action(i, frame[2], &frame[3..], ms)));
         }
         if let [0x86, 0, 120, b @ ..] = frame {
             self.live[i].cancel_action(true);
             self.live[i].climb = None;
-            return self.transaction(i, b, ms);
+            return self.transaction(i, b, ms).map(PacketOutcome::from_valid);
         }
         let moves = p.moves;
         let climb = p.climb;
-        if !self.world.handle(&mut self.live[i], frame, ms)? {
-            return Ok(false);
+        let outcome = self.world.handle(&mut self.live[i], frame, ms)?;
+        if outcome != PacketOutcome::Accepted {
+            return Ok(outcome);
         }
         if let Some(id) = self.live[i].active() {
             if let Some((_, previous, _)) = before {
@@ -1286,7 +1329,7 @@ impl Host<'_> {
                 self.script_player(id, true);
             }
         }
-        Ok(true)
+        Ok(PacketOutcome::Accepted)
     }
 }
 impl Protocol for Host<'_> {
@@ -1333,18 +1376,18 @@ impl Protocol for Host<'_> {
             Phase::Closing(_) => (),
             Phase::Login => self.logins.start(&mut self.live[i], frame, ms),
             phase => {
-                let accepted = if matches!(phase, Phase::Verifying)
+                let outcome = if matches!(phase, Phase::Verifying)
                     || self.live[i].overflow
                     || self.live[i].out.len() >= 4096
                 {
-                    false
+                    PacketOutcome::Stale
                 } else {
                     self.trade.select(Some(link));
                     let result = self.dispatch(i, frame, ms);
                     self.trade.select(None);
                     result?
                 };
-                if !accepted {
+                if outcome.terminal() {
                     self.live[i].log_refused_frame(phase, frame);
                     if matches!(phase, Phase::Active { .. })
                         && let Some((module, method)) = stock::command_route(frame)

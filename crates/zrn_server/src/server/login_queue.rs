@@ -99,6 +99,13 @@ impl Host<'_> {
     pub(super) fn finish_loading(&mut self,i:usize,ms:u64)->bool {
         let p=&mut self.live[i];
         if p.id.is_none() || p.done || !matches!(p.phase,Phase::Loading) {return false}
+        if self.world.pack.assets.settings.login_queue
+            && !self.loading.current.is_some_and(|(link, until)| link == p.link && ms < until) {
+            let link = p.link;
+            p.refuse(ms);
+            self.forget_loader(link, ms);
+            return false;
+        }
         // The peer's eight-byte load time is informational. Only the host
         // clock may expire a turn. A late completion cannot expire a successor.
         p.done=true;
@@ -130,6 +137,14 @@ impl Host<'_> {
             if let Some((link,until))=self.loading.current
                 && (ms>=until || !self.live.iter().any(|p|p.link==link && p.id.is_some()
                     && matches!(p.phase,Phase::Loading) && !p.done)) {
+                if ms >= until {
+                    if let Some(p) = self.live.iter_mut().find(|p| p.link == link
+                        && matches!(p.phase, Phase::Loading) && !p.done) {
+                        // Expiring the queue lease must also revoke the old
+                        // peer's permission to complete loading.
+                        p.refuse(ms);
+                    }
+                }
                 self.loading.current=None;
             }
             self.next_loader(ms);

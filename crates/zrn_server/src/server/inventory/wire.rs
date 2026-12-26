@@ -242,7 +242,8 @@ pub(super) fn container_request(mut input: &[u8], pos: Position) -> Result<Optio
         && y.abs_diff(pos.y.into()) <= reach).then_some(address))
 }
 
-pub(in crate::server) fn accept_container_request(input: &[u8], pos: Position) -> bool {
+#[cfg(test)]
+fn accept_container_request(input: &[u8], pos: Position) -> bool {
     match container_request(input, pos) {
         Ok(_) => true,
         Err(reason) => {

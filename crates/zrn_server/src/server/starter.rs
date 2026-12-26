@@ -397,6 +397,26 @@ pub(super) fn admitted_blood(body: &[u8]) -> Option<Stains> {
     Some(result)
 }
 
+// Validate the HumanVisual slice carried by packet 16 against the same
+// structural bounds used for the server-issued profile segment.
+pub(super) fn valid_human_visual(mut b: &[u8]) -> bool {
+    let Some(flags) = byte(&mut b) else { return false };
+    if flags & !0x7e != 0 { return false; }
+    if take(&mut b, 3 * (1 + (flags & 14).count_ones() as usize)).is_none() { return false; }
+    for _ in 0..(flags & 0x70).count_ones() {
+        if string(&mut b, 128).is_none() { return false; }
+    }
+    if visual_marks(&mut b).is_none() || arrays(&mut b, 2).is_none() { return false; }
+    if byte(&mut b) != Some(0) { return false; }
+    if string(&mut b, 128).is_none() { return false; }
+    let Some(colors) = byte(&mut b) else { return false };
+    if colors & !6 != 0 { return false; }
+    take(&mut b, 3 * colors.count_ones() as usize).is_some() && b.is_empty()
+}
+pub(super) fn human_visual_range(body: &[u8]) -> Option<std::ops::Range<usize>> {
+    Kit::parse(body).map(|kit| kit.visual)
+}
+
 pub(super) struct AdmittedVisuals<'a> {
     pub(super) human: &'a [u8],
     pub(super) issued: [(i32, &'a [u8]); 3],

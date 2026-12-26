@@ -221,6 +221,36 @@ impl Simulation {
         }
         Some(frame)
     }
+    // A valid authoritative hit records bounded combat exertion and leaves
+    // health/injury state untouched unless the body itself is already dead.
+    pub(super) fn combat_hit(&mut self, owner: OwnerId, ms: u64, condition: u8, _weapon: &str) -> bool {
+        let Some(life) = self.lives.get_mut(&owner) else { return false; };
+        if life.vitals.overall() <= 0. { return false; }
+        life.work.record(Exertion::combat(ms, condition));
+        true
+    }
+    // A barefoot glass step mutates the committed body image and returns
+    // the health/stats frames only after the caller can stage persistence.
+    pub(super) fn glass_step(
+        &mut self,
+        id: Identity,
+        link: Connection,
+        body: &mut Vec<u8>,
+        _ms: u64,
+    ) -> Option<Vec<Vec<u8>>> {
+        let life = self.lives.get_mut(&id.owner)?;
+        if life.link != link || life.vitals.overall() <= 0. || life.pose.asleep() {
+            return None;
+        }
+        let mut next = life.vitals.clone();
+        if !life.layout.glass_wound(body, &mut next) {
+            return None;
+        }
+        life.vitals = next;
+        let stats = life.layout.stats_frame(body, id.online());
+        let health = life.vitals.health_frame(id.online());
+        Some(vec![stats, health])
+    }
     pub(super) fn contact(&mut self, owner: OwnerId, count: u8, ms: u64) {
         let Some(life) = self.lives.get_mut(&owner) else {
             return;
@@ -420,6 +450,46 @@ struct Pending {
     base_exposure: f32,
 }
 impl Host<'_> {
+    pub(super) fn stepped_on_glass(&mut self, i: usize, input: &[u8], ms: u64) -> io::Result<PacketOutcome> {
+        let Some(id) = self.live[i].active() else { return Ok(PacketOutcome::Denied); };
+        let Some((_, pos, _)) = self.world.viewer(&self.live[i]) else { return Ok(PacketOutcome::Stale); };
+        let mut rest = input;
+        let Some(actor) = crate::server::network_frame::ConnectionPlayer::parse(&self.live[i], &mut rest) else {
+            return Ok(PacketOutcome::Malformed);
+        };
+        if !rest.is_empty() { return Ok(PacketOutcome::Malformed); }
+        if actor.player() != id { return Ok(PacketOutcome::Denied); }
+        if self.live[i].overflow || self.live[i].out.len() >= MAX_NOTIFICATIONS / 2 {
+            return Ok(PacketOutcome::Stale);
+        }
+        if !self.survival.summary(id.owner).is_some_and(|(_, hp)| hp > 0.) {
+            return Ok(PacketOutcome::Denied);
+        }
+        let (x, y, _) = pos.tile();
+        if !self.live[i].downloads.received_chunk((x.div_euclid(8), y.div_euclid(8))) {
+            return Ok(PacketOutcome::Stale);
+        }
+        let owner = id.owner;
+        let link = self.live[i].link;
+        let Some(profile) = self.world.records.get_mut(&owner).and_then(|r| r.profile.as_mut()) else {
+            return Ok(PacketOutcome::Stale);
+        };
+        let Some(dressed) = starter::dressed(&profile.body) else {
+            return Ok(PacketOutcome::Denied);
+        };
+        // Shoes (the third issued layer) protect the feet; without them the
+        // committed foot health is reduced and the frames are published.
+        if dressed & 4 != 0 {
+            return Ok(PacketOutcome::Accepted);
+        }
+        let Some(frames) = self.survival.glass_step(id, link, &mut profile.body, ms) else {
+            return Ok(PacketOutcome::Stale);
+        };
+        for frame in frames {
+            self.live[i].notify(frame);
+        }
+        Ok(PacketOutcome::Accepted)
+    }
     pub(super) fn begin_life(&mut self, i: usize, ms: u64) -> io::Result<()> {
         let id = self.live[i].active().ok_or_else(invalid)?;
         let profile = self.world.records[&id.owner]

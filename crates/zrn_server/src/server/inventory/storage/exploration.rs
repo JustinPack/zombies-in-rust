@@ -280,25 +280,25 @@ impl Host<'_> {
         index: usize,
         input: &[u8],
         pos: Position,
-    ) -> io::Result<bool> {
+    ) -> io::Result<PacketOutcome> {
         let address = match wire::container_request(input, pos) {
             Ok(Some(address)) => address,
-            Ok(None) => return Ok(true),
+            Ok(None) => return Ok(PacketOutcome::Stale),
             Err(reason) => {
                 eprintln!("Refused RequestItemsForContainer: {reason}");
-                return Ok(false);
+                return Ok(PacketOutcome::Malformed);
             }
         };
         let key = match address {
             Address::Furniture(tile, object, compartment) =>
                 self.world.storage.lookup(&wire::furniture(tile, object, compartment)),
             Address::Corpse(tile, slot) => self.world.storage.lookup_corpse(tile, slot),
-            _ => return Ok(true),
+            _ => return Ok(PacketOutcome::Stale),
         };
         let Some(key) = key else {
-            return Ok(true);
+            return Ok(PacketOutcome::Stale);
         };
-        self.explore_site(index, key)
+        Ok(PacketOutcome::from_valid(self.explore_site(index, key)?))
     }
     pub(in crate::server::inventory) fn explore_site(
         &mut self,

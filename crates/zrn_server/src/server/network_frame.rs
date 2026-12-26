@@ -1,5 +1,28 @@
 use super::{Connection, Host, Identity, Lane, NativeSend, Peer, Position};
 
+// Explicit handler outcomes. Only malformed protocol data terminates a
+// session; an ordinary denied, stale or unsupported action leaves the
+// connection open for the next valid request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PacketOutcome {
+    Accepted,
+    Denied,
+    Stale,
+    Unsupported,
+    Malformed,
+}
+impl PacketOutcome {
+    pub(super) fn terminal(self) -> bool {
+        matches!(self, Self::Malformed)
+    }
+    pub(super) fn from_valid(accepted: bool) -> Self {
+        if accepted { Self::Accepted } else { Self::Denied }
+    }
+    pub(super) fn from_strict(accepted: bool) -> Self {
+        if accepted { Self::Accepted } else { Self::Malformed }
+    }
+}
+
 // In requests, this short names a slot local to the sending connection.
 // In published state it names the resolved player's global online ID.
 #[derive(Clone, Copy)]
@@ -151,9 +174,13 @@ impl Traffic {
 #[repr(u16)]
 pub(super) enum PacketKind {
     ConnectedPlayer = 7,
+    HumanVisual = 16,
     PlayerUpdateReliable = 13,
     SyncClothing = 17,
+    SyncVisuals = 18,
     Equip = 19,
+    ChangeSafety = 23,
+    ForageItemFound = 29,
     AddXPMultiplier = 20,
     HaloText = 21,
     SyncPlayerStats = 27,
@@ -182,6 +209,7 @@ pub(super) enum PacketKind {
     Ping = 116,
     WorldMapPlayerPosition = 118,
     ItemTransaction = 120,
+    FishingAction = 124,
     NetTimedAction = 122,
     AddInventoryItemToContainer = 125,
     RemoveInventoryItemFromContainer = 126,
@@ -196,12 +224,17 @@ pub(super) enum PacketKind {
     GlobalObjects = 144,
     GlobalModData = 147,
     SyncItemFields = 149,
+    PlayerHit = 152,
     PlayerDamage = 167,
     PlayerStats = 168,
     PlayerHealth = 169,
+    PlayerEmptyShot = 174,
+    PlayerSteppedOnGlass = 175,
     PlayerInjuries = 170,
     PlayerEffects = 171,
     PlayerXp = 172,
+    RangedWeaponSound = 178,
+    LoopedRangedWeaponSound = 179,
     AddAmbient = 181,
     PlayWorldSound = 183,
     PlaySoundEveryPlayer = 185,
@@ -356,6 +389,11 @@ impl PacketKind {
     pub(super) fn start_packet(self) -> Vec<u8> {
         let [hi, lo] = (self as u16).to_be_bytes();
         vec![134, hi, lo]
+    }
+
+    pub(super) fn body(self, frame: &[u8]) -> Option<&[u8]> {
+        let [hi, lo] = (self as u16).to_be_bytes();
+        frame.strip_prefix(&[134, hi, lo])
     }
 
     pub(super) fn send_packet(

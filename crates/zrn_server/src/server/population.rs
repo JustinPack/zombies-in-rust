@@ -161,6 +161,7 @@ struct Zombie {
     wander_radius: u16,
     wander_delay: f32,
     indoor_spawn: bool,
+    health: f32,
 }
 struct Noise {
     at: Tile,
@@ -333,6 +334,7 @@ impl Population {
                 wander_radius: 12,
                 wander_delay: 0.,
                 indoor_spawn: world.power.room_key(tile).is_some(),
+                health: 1.0,
             });
         }
         pop.save = Some(save);
@@ -1051,6 +1053,44 @@ impl Host<'_> {
             self.send_population(i, None);
         }
         Ok(())
+    }
+    // Authoritative melee target checks. None means the actor id is stale;
+    // Some(false) means it exists but is outside the weapon's reach.
+    pub(super) fn zombie_reach(&self, id: i16, pos: Position) -> Option<bool> {
+        let index = id.checked_sub(1)?;
+        if index < 0 { return None; }
+        let zombie = self.population.actors.get(index as usize)?;
+        let (x, y, z) = pos.tile();
+        Some(zombie.tile.2 == z
+            && zombie.tile.0.abs_diff(x) <= 2
+            && zombie.tile.1.abs_diff(y) <= 2)
+    }
+    // Returns true when this hit killed the actor. Dead actors are removed
+    // from the live simulation and their handle retired from the world.
+    pub(super) fn damage_zombie(&mut self, id: i16, amount: f32) -> bool {
+        if !amount.is_finite() || amount <= 0. { return false; }
+        let Some(index) = id.checked_sub(1).filter(|&v| v >= 0) else { return false; };
+        let index = index as usize;
+        let Some(zombie) = self.population.actors.get_mut(index) else { return false; };
+        zombie.health = (zombie.health - amount).max(0.);
+        if zombie.health > 0. { return false; }
+        let zombie = self.population.actors.remove(index);
+        let _ = self.world.app.retire_actor(zombie.actor);
+        true
+    }
+    pub(super) fn population_after_hit(&mut self, i: usize, _ms: u64) {
+        let active: Vec<_> = self
+            .live
+            .iter()
+            .enumerate()
+            .filter_map(|(index, p)| p.active().map(|_| index))
+            .collect();
+        for index in active {
+            if self.live[index].active().is_some() {
+                self.send_population(index, None);
+            }
+        }
+        let _ = i;
     }
     pub(super) fn forget_target(&mut self, online: i16) {
         self.population.footsteps.retain(|(id, _)| *id != online);

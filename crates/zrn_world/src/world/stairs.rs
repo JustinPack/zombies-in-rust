@@ -61,7 +61,7 @@ impl World {
             .copied()
             .unwrap_or_else(|| self.ground(t.0, t.1, t.2).unwrap_or(0) >> 5)
     }
-    fn stair_transition(&self, from: Tile, dir: Direction) -> Option<Tile> {
+    pub(super) fn stair_transition(&self, from: Tile, dir: Direction) -> Option<Tile> {
         let tag = self.stair_tag(from);
         let (dx, dy) = dir.delta();
         if tag == LANDING && matches!(dir, Direction::South | Direction::East) {
@@ -108,11 +108,5 @@ impl World {
         // Allow small network/animation interpolation differences only
         // within a verified tread. A different floor still needs a link.
         (low - 0.04..=high + 0.04).contains(&z) && z >= tile.2 as f32 && z <= tile.2 as f32 + 1.0
-    }
-    pub(super) fn stock_target(&self, from: Tile, dir: Direction) -> Option<Tile> {
-        if let Some(to) = self.stair_transition(from, dir) {
-            return (!self.obstructed(from, to) && self.gate_on(from, dir).is_none()).then_some(to);
-        }
-        self.cardinal_target(from, dir).ok()
     }
 }

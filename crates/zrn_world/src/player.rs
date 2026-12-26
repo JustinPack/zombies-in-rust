@@ -70,7 +70,7 @@
 
 use crate::network::{DecodeError, PlayerMovementBody, PredictionKind, decode_player_movement};
 use crate::session::{SessionId, SessionServer};
-use crate::world::{Direction, EntityHandle, EntityKind, StepError, WALK_CHUNKS, WALK_RADIUS, World, walk_bit};
+use crate::world::{Direction, EntityHandle, EntityKind, StepBlock, StepError, WALK_CHUNKS, WALK_RADIUS, World, walk_bit};
 
 pub const WALK_STEP_MS: u64 = 120;
 
@@ -207,6 +207,7 @@ pub enum MovementOutcome {
     /// position. The player stays at the authoritative tile.
     Blocked {
         authoritative: (i32, i32, i32),
+        reason: StepBlock,
         correction: MovementCorrection,
     },
 }
@@ -357,17 +358,24 @@ fn apply_report(
             || (f64::from(p.x) - f64::from(from.0) - 0.5).abs() > limit
             || (f64::from(p.y) - f64::from(from.1) - 0.5).abs() > limit
         {
-            return blocked(world, entity, sid, from, policy);
+            return blocked(world, entity, sid, from, policy, StepBlock::HeightMismatch { tile: from });
         }
         let dx = i64::from(to_tile("x", p.x)?) - i64::from(from.0);
         let dy = i64::from(to_tile("y", p.y)?) - i64::from(from.1);
         let distance = dx.unsigned_abs().max(dy.unsigned_abs());
-        if distance > WALK_RADIUS as u64 || (distance == 0 && !world.matches_height(from, sample)) {
-            return blocked(world, entity, sid, from, policy);
+        if distance > WALK_RADIUS as u64 {
+            return blocked(world, entity, sid, from, policy, StepBlock::InvalidDistance {
+                dx: dx as i32,
+                dy: dy as i32,
+            });
+        }
+        if distance == 0 && !world.matches_height(from, sample) {
+            return blocked(world, entity, sid, from, policy, StepBlock::HeightMismatch { tile: from });
         }
         if distance == 0 || elapsed_ms < WALK_STEP_MS * distance {
             return Ok(MovementOutcome::NoOp { tile: from });
         }
+        let mut reason = None;
         let step = match sill {
             Some(s)
                 if p.z == s.z as f32
@@ -378,17 +386,34 @@ fn apply_report(
                             i64::from(s.to.1) - i64::from(from.1),
                         ) =>
             {
-                if excluded & walk_bit(dx as i32, dy as i32) != 0 {None}
-                else {world.step_sill(entity, s.from, s.to, s.z)}
+                if excluded & walk_bit(dx as i32, dy as i32) != 0 {
+                    reason = Some(StepBlock::Excluded {
+                        at: from,
+                        delta: (dx as i32, dy as i32),
+                    });
+                    None
+                } else {
+                    let r = world.step_sill(entity, s.from, s.to, s.z);
+                    if r.is_none() { reason = Some(StepBlock::SillBlocked { at: from }); }
+                    r
+                }
             }
-            _ => world.step_window(entity, dx as i32, dy as i32, sample, &received, excluded),
+            _ => match world.step_window_detailed(
+                entity, dx as i32, dy as i32, sample, &received, excluded,
+            ) {
+                Ok(target) => Some(target),
+                Err(block) => {
+                    reason = Some(block);
+                    None
+                }
+            },
         };
         return match step {
             Some(target) => Ok(MovementOutcome::Moved {
                 from,
                 to: target.tile,
             }),
-            None => blocked(world, entity, sid, from, policy),
+            None => blocked(world, entity, sid, from, policy, reason.unwrap_or(StepBlock::HeightMismatch { tile: from })),
         };
     }
     // Exact floor equality in f64 — the one representation exact for both
@@ -428,7 +453,14 @@ fn apply_report(
             to: record.tile,
         }),
         Err(StepError::ClosedEdge { authoritative }) => {
-            blocked(world, entity, sid, authoritative, policy)
+            blocked(
+                world,
+                entity,
+                sid,
+                authoritative,
+                policy,
+                StepBlock::ClosedEdge { from: authoritative, dir: direction },
+            )
         }
         Err(other) => Err(MovementRefusal::Step(other)),
     }
@@ -440,6 +472,7 @@ fn blocked(
     sid: SessionId,
     authoritative: (i32, i32, i32),
     policy: MovementPolicy,
+    reason: StepBlock,
 ) -> Result<MovementOutcome, MovementRefusal> {
     // The bound player's server-selected online ID: this crate's
     // NetworkId (wire-visible, server-chosen, dies with the
@@ -464,6 +497,7 @@ fn blocked(
     }
     Ok(MovementOutcome::Blocked {
         authoritative,
+        reason,
         correction: MovementCorrection {
             to: sid,
             online_id,

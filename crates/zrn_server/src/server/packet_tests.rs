@@ -1,5 +1,5 @@
 //! Protocol boundary regression tests. These do not claim gameplay parity.
-use super::{network_frame::PacketKind, stock};
+use super::{network_frame::{PacketKind, PacketOutcome}, stock};
 
 #[test]
 fn time_sync_uses_two_big_endian_longs_and_exact_length() {
@@ -116,4 +116,33 @@ fn multipart_lobby_waits_for_delivery_and_matching_ack() {
     assert!(!transfer.pending());
     assert!(transfer.acknowledge(1, &mut queue, 201));
     assert!(queue.is_empty());
+}
+
+#[test]
+fn packet_outcomes_only_treat_malformed_data_as_terminal() {
+    assert!(!PacketOutcome::Accepted.terminal());
+    assert!(!PacketOutcome::Denied.terminal());
+    assert!(!PacketOutcome::Stale.terminal());
+    assert!(!PacketOutcome::Unsupported.terminal());
+    assert!(PacketOutcome::Malformed.terminal());
+    assert_eq!(PacketOutcome::from_valid(true), PacketOutcome::Accepted);
+    assert_eq!(PacketOutcome::from_valid(false), PacketOutcome::Denied);
+    assert_eq!(PacketOutcome::from_strict(false), PacketOutcome::Malformed);
+}
+
+#[test]
+fn container_outcomes_preserve_compartment_and_staleness() {
+    let pos = stock::Position { x: 100, y: 200, z: 0.0 };
+    let corpse = [0, 0, 1, 0, 0, 0, 100, 0, 0, 0, 200, 0, 0, 2];
+    let object = [0, 0, 3, 0, 0, 0, 100, 0, 0, 0, 200, 0, 0, 2];
+    assert_eq!(super::inventory::container_outcome(&corpse, pos), PacketOutcome::Accepted);
+    assert_eq!(super::inventory::container_outcome(&object, pos), PacketOutcome::Stale);
+    let moved = stock::Position { x: 102, ..pos };
+    assert_eq!(super::inventory::container_outcome(&corpse, moved), PacketOutcome::Stale);
+    let mut bad = corpse.to_vec();
+    bad[2] = 255;
+    assert_eq!(super::inventory::container_outcome(&bad, pos), PacketOutcome::Malformed);
+    let mut trailing = corpse.to_vec();
+    trailing.push(0);
+    assert_eq!(super::inventory::container_outcome(&trailing, pos), PacketOutcome::Malformed);
 }
