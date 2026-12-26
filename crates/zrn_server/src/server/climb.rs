@@ -147,10 +147,15 @@ pub(super) fn seated(who: i16, pos: Position, entering: bool) -> Vec<u8> {
 
 // FitnessState.stage is an observation, never the exercise repetition
 // clock. In particular, a stream of Execute packets has zero XP value.
+// The reported tile may lag the authoritative tile by one step (the
+// client exits the animation as it starts walking away, before the
+// server commits the move), so accept a one-tile tolerance; the
+// exercise/state checks in `exercise_state` decide what the report
+// may change.
 pub(super) fn fitness_stage(frame: &[u8], who: i16, pos: Position) -> Option<(survival::Exercise, u32)> {
     let mut b = Input(frame);
     for c in [pos.x, pos.y] {
-        if f32::from_be_bytes(b.read()?).floor() != f32::from(c) {
+        if (f32::from_be_bytes(b.read()?).floor() - f32::from(c)).abs() > 1. {
             return None;
         }
     }

@@ -180,11 +180,17 @@ impl Host<'_> {
             return false;
         };
         if let Some(work) = &mut self.live[i].workout.pending
-            && work.tile == pos.tile()
             && work.req.exercise == ex
         {
             match stage {
-                0 => work.entered = true,
+                // Enter only counts on the exercise tile itself.
+                0 if work.tile == pos.tile() => work.entered = true,
+                // Exit ends the workout wherever the client now stands:
+                // a movement correction may not have committed yet, so
+                // gating on the authoritative tile here left the workout
+                // running after the player had visibly walked away.
+                // `advance_workouts` still retires it if the authoritative
+                // tile moved without an Exit report.
                 2 if work.entered => self.live[i].cancel_workout(false),
                 // Execute is a local animation observation and may arrive
                 // before the timer due time or after a repeated packet.

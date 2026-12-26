@@ -312,17 +312,35 @@ impl Host<'_> {
             return Ok(true);
         }
         let coord = (site.tile.0 / 8, site.tile.1 / 8);
-        if site.rolled
-            || p.overflow
-            || p.out.len() >= MAX_NOTIFICATIONS
-            || self.fleet.occupied(p.link).is_some()
-            || !p.downloads.received_chunk(coord)
-            || !site.access(key, p, w)
-            || !p
-                .active()
-                .and_then(|id| self.survival.summary(id.owner))
-                .is_some_and(|(_, hp)| hp > 0.)
+        // Each bail-out names its gate: an exploration that silently
+        // returns Ok(true) leaves the client with an empty container and
+        // no server-side trace.
+        let denied = if site.rolled {
+            Some("already_rolled")
+        } else if p.overflow {
+            Some("overflow")
+        } else if p.out.len() >= MAX_NOTIFICATIONS {
+            Some("out_full")
+        } else if self.fleet.occupied(p.link).is_some() {
+            Some("seated")
+        } else if !p.downloads.received_chunk(coord) {
+            Some("chunk_not_received")
+        } else if !site.access(key, p, w) {
+            Some("access")
+        } else if !p
+            .active()
+            .and_then(|id| self.survival.summary(id.owner))
+            .is_some_and(|(_, hp)| hp > 0.)
         {
+            Some("dead")
+        } else {
+            None
+        };
+        if let Some(reason) = denied {
+            eprintln!(
+                "Explore denied: key={key} site={:?} reason={reason}",
+                site.tile
+            );
             return Ok(true);
         }
         self.fill_site(key, None)

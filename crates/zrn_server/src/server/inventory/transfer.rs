@@ -1050,6 +1050,10 @@ impl Host<'_> {
                 .pending
                 .push_back(Pending::accepted(request, quote, ms));
         } else {
+            eprintln!(
+                "Transfer denied: tx={tx} legs={} (quote/permits failed)",
+                request.legs.len()
+            );
             self.live[i].transactions.remember(request, None);
             self.live[i].notify(reject(tx));
         }

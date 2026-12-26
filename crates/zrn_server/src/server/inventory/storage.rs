@@ -274,26 +274,90 @@ impl BoxSite {
         }
     }
     fn access(&self, key: u16, p: &Peer, w: &WorldHost<'_>) -> bool {
-        if !w.permits_loot(p,self.tile) {return false}
+        // Diagnostic: every denial names its gate. Loot and transfer
+        // failures are otherwise indistinguishable silent Ok(true)s.
+        macro_rules! deny {
+            ($reason:expr) => {{
+                eprintln!(
+                    "Access denied: key={key} site={:?} reason={}",
+                    self.tile, $reason
+                );
+                return false;
+            }};
+        }
+        if !w.permits_loot(p,self.tile) {deny!("permits_loot")}
         if let Some(part) = &self.vehicle {
             return part.access(self.tile, p, w, None);
         }
         let Phase::Active { admission, .. } = p.phase else {
-            return false;
+            deny!("not_active")
         };
-        p.downloads
+        if !p
+            .downloads
             .seen_storage
             .get(&key)
             .is_some_and(|seen| Arc::ptr_eq(seen, &self.view))
-            && (self.corpse.is_none()
-                || w.viewer(p)
-                    .is_some_and(|(_, pos, _)| floor::reachable(w, p, pos.tile(), self.tile)))
-            && self.faces.iter().any(|&face| {
-                p.downloads.received_chunk((face.0 / 8, face.1 / 8))
-                    && w.app
-                        .can_access(&admission, p.active().unwrap().owner, face)
-                    && !w.app.world().obstructed(face, self.tile)
-            })
+        {
+            deny!("seen_storage")
+        }
+        let Some((_, pos, _)) = w.viewer(p) else {
+            deny!("no_viewer")
+        };
+        let here = pos.tile();
+        if self.corpse.is_some() && !floor::reachable(w, p, here, self.tile) {
+            deny!("corpse_unreachable")
+        }
+        if here.2 != self.tile.2
+            || !w
+                .app
+                .can_access(&admission, p.active().unwrap().owner, here)
+        {
+            deny!("binding_or_level")
+        }
+        // Approach faces are the audited front tiles. They are a subset of
+        // the tiles a player can stand on, not the only ones: a container
+        // whose geometry yields no faces (mask-less open ground) or one
+        // approached from its side was previously unreachable even though
+        // the client legitimately opened it from an adjacent tile.
+        if self.faces.contains(&here)
+            && p.downloads.received_chunk((here.0 / 8, here.1 / 8))
+            && !w.app.world().obstructed(here, self.tile)
+        {
+            return true;
+        }
+        // Adjacency fallback: stand on the container tile, or on a
+        // cardinal neighbour with both static edges open, the chunk
+        // downloaded and no dynamic barrier between. Same gate
+        // `floor::reachable` uses for floor pickups.
+        if here == self.tile
+            || here.0.abs_diff(self.tile.0) + here.1.abs_diff(self.tile.1) == 1
+        {
+            if !p.downloads.received_chunk((here.0 / 8, here.1 / 8)) {
+                deny!("chunk_not_received")
+            }
+            if w.app.world().obstructed(here, self.tile) {
+                deny!("obstructed")
+            }
+            if here != self.tile {
+                let dir = match (self.tile.0 - here.0, self.tile.1 - here.1) {
+                    (0, -1) => crate::world::Direction::North,
+                    (1, 0) => crate::world::Direction::East,
+                    (0, 1) => crate::world::Direction::South,
+                    (-1, 0) => crate::world::Direction::West,
+                    _ => deny!("not_adjacent"),
+                };
+                let fwd = w.app.world().crossing_open(here.0, here.1, here.2, dir);
+                let back = w
+                    .app
+                    .world()
+                    .crossing_open(self.tile.0, self.tile.1, self.tile.2, dir.opposite());
+                if fwd != Some(true) || back != Some(true) {
+                    deny!("crossing_closed")
+                }
+            }
+            return true;
+        }
+        deny!("not_adjacent")
     }
 }
 pub(super) fn factory_id(id: i32) -> bool {

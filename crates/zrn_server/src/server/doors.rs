@@ -680,11 +680,13 @@ impl Host<'_> {
             return self.sync_panels(i, group, member, frame);
         }
         let Some(&site) = self.world.doors.by_site.get(&(tile, frame[15])) else {
+            eprintln!("Door sync ignored: unknown site tile={tile:?} index={}", frame[15]);
             return Ok(true);
         };
         let door = &mut self.world.doors.openings[site];
         let layout = door.layout;
         if !peer.downloads.seen_doors.contains_key(&layout.key) {
+            eprintln!("Door sync denied: key={} tile={tile:?} reason=seen_doors", layout.key);
             return Ok(true);
         }
         let keys = &self.world.doors.keys;
@@ -705,6 +707,12 @@ impl Host<'_> {
             || (desired == Latch::Open) == door.state.open()
             || frame != layout.frame(desired, actor)
         {
+            if frame != layout.frame(desired, actor) {
+                eprintln!(
+                    "Door sync denied: key={} tile={tile:?} reason=frame_mismatch desired={desired:?} actor={actor}",
+                    layout.key
+                );
+            }
             None
         } else if layout.door {
             self.world.app.change_door(
@@ -719,6 +727,12 @@ impl Host<'_> {
                 .app
                 .change_window(&admission, [tile, layout.other()], keys, door.state)?
         };
+        if next.is_none() && frame == layout.frame(desired, actor) && !outside {
+            eprintln!(
+                "Door sync denied: key={} tile={tile:?} reason=change_refused (endpoint/obstacle)",
+                layout.key
+            );
+        }
         if let Some(next) = next {
             door.state = next;
             layout.publish(&mut self.world.map, desired);
