@@ -622,6 +622,7 @@ impl Host<'_> {
     }
     pub(super) fn drink(&mut self, i: usize, b: &[u8], ms: u64) -> io::Result<bool> {
         let [0, a, b, c, d] = *b else {
+            eprintln!("Drink denied: len={} head={:02x?}", b.len(), &b[..b.len().min(8)]);
             return Ok(false);
         };
         let Some(id) = self.live[i].active() else {

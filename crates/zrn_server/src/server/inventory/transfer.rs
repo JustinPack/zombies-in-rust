@@ -993,9 +993,17 @@ impl Host<'_> {
             return Ok(false);
         };
         let Some(id) = self.live[i].bind_transfer_actor(&self.world.app) else {
+            eprintln!("Transfer denied: tx={tx} reason=bind_actor");
             return Ok(false);
         };
         let parsed = Batch::parse(&self.world, &self.live[i], b);
+        if parsed.is_none() {
+            eprintln!(
+                "Transfer denied: tx={tx} reason=parse len={} head={:02x?}",
+                b.len(),
+                &b[..b.len().min(16)]
+            );
+        }
         let p = &mut self.live[i];
         if let Some(at) = p
             .transactions
