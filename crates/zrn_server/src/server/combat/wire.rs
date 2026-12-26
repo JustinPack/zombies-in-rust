@@ -100,11 +100,17 @@ fn player_hit_base(r: &mut Reader<'_>) -> Option<()> {
     r.f32()?; // useChargeDelta
     r.i32()?; // recoilDelay
     let standing = usize::from(r.u8()?);
-    if standing > 64 { return None; }
+    if standing > 100 { return None; }
     for _ in 0..standing { hit_info(r)?; }
     let prone = usize::from(r.u8()?);
-    if prone > 64 { return None; }
+    if prone > 100 { return None; }
     for _ in 0..prone { hit_info(r)?; }
+    // Player.hitList: a count byte plus HitInfo entries, written after
+    // AttackVars and before the nested PlayerHit weapon id. Skipping
+    // this desyncs every subsequent field by one byte.
+    let hit_list = usize::from(r.u8()?);
+    if hit_list > 100 { return None; }
+    for _ in 0..hit_list { hit_info(r)?; }
     r.i32()?; // nested weapon id; outer id is authoritative
     let count = usize::from(r.u8()?);
     if count > 100 { return None; }
@@ -174,7 +180,9 @@ fn nested(r: &mut Reader<'_>, kind: i16) -> Option<NestedHit> {
 pub(super) fn decode_tail(mut body: &[u8]) -> Option<HitPacket> {
     let mut r = Reader::new(&mut body);
     let weapon = r.i32()?;
-    if weapon < 0 { return None; }
+    // -1 is the stock unarmed sentinel (shove / foot stomp with no item
+    // in hand); anything below it is not a valid weapon reference.
+    if weapon < -1 { return None; }
     let count = usize::from(r.u8()?);
     if count > 100 { return None; }
     let mut hits = Vec::with_capacity(count);
@@ -204,7 +212,13 @@ mod tests {
         out.extend((s.len() as u16).to_be_bytes());
         out.extend(s.as_bytes());
     }
-    fn base(out: &mut Vec<u8>, hits: u8) {
+    fn hit_info_bytes(out: &mut Vec<u8>) {
+        out.push(0); out.extend(0i16.to_be_bytes()); // MovingObject: none
+        out.push(0); // NetObject: no window
+        for _ in 0..5 { out.extend(0f32.to_be_bytes()); }
+        out.extend(0i32.to_be_bytes()); // chance
+    }
+    fn base(out: &mut Vec<u8>, hits: u8, hit_list: u8) {
         out.extend(1i16.to_be_bytes()); // character id
         out.push(1); // player type
         out.extend(0i16.to_be_bytes());
@@ -217,6 +231,8 @@ mod tests {
         out.extend(0f32.to_be_bytes());
         out.extend(0i32.to_be_bytes());
         out.push(0); out.push(0); // standing/prone
+        out.push(hit_list); // Player.hitList count
+        for _ in 0..hit_list { hit_info_bytes(out); }
         out.extend(7i32.to_be_bytes()); // nested weapon id
         out.push(hits);
         out.push(0); // tracers count
@@ -227,7 +243,7 @@ mod tests {
         out.extend(weapon.to_be_bytes());
         out.push(1);
         out.extend(156i32.to_be_bytes());
-        base(&mut out, 0);
+        base(&mut out, 0, 0);
         out.extend(id.to_be_bytes());
         out.push(3); out.extend(0i16.to_be_bytes());
         for _ in 0..3 { utf(&mut out, ""); }
@@ -251,7 +267,7 @@ mod tests {
         two.push(2);
         for id in [3i16, 4] {
             two.extend(156i32.to_be_bytes());
-            base(&mut two, 0);
+            base(&mut two, 0, 0);
             two.extend(id.to_be_bytes());
             two.push(3); two.extend(0i16.to_be_bytes());
             for _ in 0..3 { utf(&mut two, ""); }
@@ -261,6 +277,36 @@ mod tests {
             two.push(0); two.extend(0f32.to_be_bytes());
         }
         assert_eq!(decode(&two[3..]).unwrap().hits.len(), 2);
+    }
+    #[test]
+    fn unarmed_weapon_sentinel_decodes() {
+        let frame = zombie_frame(-1, 7);
+        let packet = decode(&frame[3..]).unwrap();
+        assert_eq!(packet.weapon, -1);
+        assert_eq!(packet.hits, vec![NestedHit::Zombie { id: 7, flags: 0 }]);
+        // Only -1 is special; other negatives stay malformed.
+        assert!(decode(&zombie_frame(-2, 7)[3..]).is_none());
+    }
+    #[test]
+    fn player_hit_list_entries_are_consumed_before_weapon() {
+        // A non-empty Player.hitList must not desync the nested weapon /
+        // hits / tracers that follow it.
+        let mut out = vec![0, 0, 152];
+        out.extend(0i16.to_be_bytes()); // actor slot
+        out.extend((-1i32).to_be_bytes()); // unarmed sentinel
+        out.push(1); // one nested packet
+        out.extend(156i32.to_be_bytes()); // PlayerHitZombie
+        base(&mut out, 0, 1);
+        out.extend(7i16.to_be_bytes()); // zombie id
+        out.push(3); out.extend(0i16.to_be_bytes());
+        for _ in 0..3 { utf(&mut out, ""); }
+        out.extend(0i16.to_be_bytes()); // zombie flags
+        utf(&mut out, ""); utf(&mut out, "");
+        for _ in 0..2 { out.extend(0f32.to_be_bytes()); }
+        out.push(0); out.extend(0f32.to_be_bytes());
+        let packet = decode(&out[3..]).unwrap();
+        assert_eq!(packet.weapon, -1);
+        assert_eq!(packet.hits, vec![NestedHit::Zombie { id: 7, flags: 0 }]);
     }
     #[test]
     fn truncation_and_trailing_data_are_rejected() {
