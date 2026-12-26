@@ -33,7 +33,7 @@ mod navigation;
 mod stairs;
 mod vehicles;
 use slotmap::{SlotMap, new_key_type};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 pub use vehicles::VehicleShape;
 
@@ -482,16 +482,45 @@ impl World {
             || !self.terrain.vehicles.bodies.is_empty()
         {
             let (dx, dy) = dir.delta();
-            if let (Some(nx), Some(ny)) = (x.checked_add(dx), y.checked_add(dy))
-                && self.obstructed((x, y, z), (nx, ny, z))
-            {
-                return Some(false);
+            if let (Some(nx), Some(ny)) = (x.checked_add(dx), y.checked_add(dy)) {
+                let to = (nx, ny, z);
+                // Refuse walls and occupied destinations, but never trap an
+                // entity on the tile it already occupies. `obstructed()`
+                // keeps its occupied(a) semantics for stairs/climbing/
+                // trading; only the crossing decision relaxes the source.
+                if self.barrier((x, y, z), to) || self.occupied(to) {
+                    return Some(false);
+                }
             }
         }
         Some(match self.gate_on((x, y, z), dir) {
             Some(gate) => gate.open && gate.permits((x, y, z), dir),
             None => edge,
         })
+    }
+    /// Diagnostic for a `ClosedEdge` refusal: which layer closed the
+    /// crossing. `ground` is a bitmask (16 = tile present, bit 0 north,
+    /// bit 1 east, bit 2 south, bit 3 west; top bits are stair tags).
+    /// Logs only field values, never payloads.
+    pub fn explain_crossing(&self, from: Tile, dir: Direction) -> String {
+        let (dx, dy) = dir.delta();
+        let to = (
+            from.0.saturating_add(dx),
+            from.1.saturating_add(dy),
+            from.2,
+        );
+        format!(
+            "staging={:?} overlay={:?} ground={:?} gate={:?} barrier={} occ_from={} occ_to={} veh_from={} veh_to={}",
+            self.terrain.staging.tile(from.0, from.1, from.2),
+            self.terrain.tiles.get(&from),
+            self.terrain.ground.tile(from.0, from.1, from.2),
+            self.gate_on(from, dir).map(|g| (g.open, g.permits(from, dir))),
+            self.barrier(from, to),
+            self.terrain.occupied.contains_key(&from),
+            self.terrain.occupied.contains_key(&to),
+            self.terrain.vehicles.bodies.contains_key(&from),
+            self.terrain.vehicles.bodies.contains_key(&to),
+        )
     }
     pub fn obstructed(&self, a: Tile, b: Tile) -> bool {
         self.barrier(a, b) || self.occupied(a) || self.occupied(b)
@@ -889,16 +918,35 @@ impl World {
     /// edges a fixture needs. Steps are decided by the source tile's edge;
     /// absent tiles (at position or target, on the entity's floor) refuse
     /// with `NoTerrain`.
+    fn ground_edges(&self, x: i32, y: i32, z: i32) -> Option<[bool; 4]> {
+        let bits = self.terrain.ground.tile(x, y, z)?;
+        Some(std::array::from_fn(|i| bits & (1 << i) != 0))
+    }
+
     pub fn declare_tile(&mut self, x: i32, y: i32, z: i32) {
+        // Seed from the compacted ground when present: an overlay entry
+        // hides ground in `edge_open`, so re-declaring a compacted tile
+        // as all-closed would wall it off. Ground is empty until
+        // compaction, so startup behaviour is unchanged.
+        let seeded = self.ground_edges(x, y, z).unwrap_or([false; 4]);
         self.terrain
             .tiles
             .entry((x, y, z))
-            .or_insert_with(|| [false; 4]);
+            .or_insert(seeded);
     }
 
     /// Sets whether the source tile's cardinal edge may be crossed. Has no
     /// effect when the tile does not exist on this floor; declare it first.
     pub fn set_edge_open(&mut self, x: i32, y: i32, z: i32, dir: Direction, open: bool) {
+        // Materialise a ground-only tile into the overlay first, carrying
+        // its other edges, so the change takes effect instead of silently
+        // doing nothing on a tile that only exists in `ground`.
+        if !self.terrain.tiles.contains_key(&(x, y, z))
+            && self.terrain.staging.tile(x, y, z).is_none()
+            && let Some(edges) = self.ground_edges(x, y, z)
+        {
+            self.terrain.tiles.insert((x, y, z), edges);
+        }
         if let Some(edges) = self.terrain.tiles.get_mut(&(x, y, z)) {
             edges[dir.index()] = open;
         }
@@ -1158,6 +1206,29 @@ impl World {
             .checked_add(7)
             .ok_or(MaskImportError::CoordinateOverflow)?;
 
+        // An entirely-zero chunk carries no collision data at all: the
+        // bake only records masks for chunks containing collision-relevant
+        // squares (the building district). Open ground is recorded as all
+        // zeros, not as closed tiles. Treating it as 64 closed (or absent)
+        // tiles stranded players on the inferred one-tile ring around the
+        // district (see Pass 2 below): a tile whose only authority was a
+        // neighbour's open edge, with every outgoing edge closed. Declare
+        // the whole chunk open instead; edges leaving the chunk are still
+        // gated by tile existence at step time. A chunk with any nonzero
+        // byte keeps the per-byte semantics below, where a zero byte is a
+        // real closed tile.
+        if mask.iter().all(|&byte| byte == 0) {
+            for ly in 0..8i32 {
+                for lx in 0..8i32 {
+                    self.terrain.tiles.insert(
+                        (base_x + lx, base_y + ly, GROUND),
+                        [true; 4],
+                    );
+                }
+            }
+            return Ok(());
+        }
+
         // Only the neighbour coordinates actually selected by set bits are
         // checked — not a hypothetical ring. An open edge pointing outside
         // the representable range is refused before any mutation.
@@ -1207,48 +1278,52 @@ impl World {
             }
         }
 
-        // Pass 2: an open outgoing edge is evidence the pointed-at neighbour
-        // exists. Materialise any such neighbour that is not already known,
-        // with no open outgoing edges. Never overwrite a tile that pass 1
-        // (or a prior import) already declared. Every neighbour coordinate
-        // was validated above, so these additions cannot overflow.
-        for ly in 0..8i32 {
-            for lx in 0..8i32 {
-                let byte = mask[(ly * 8 + lx) as usize];
-                if byte == 0 {
-                    continue;
-                }
-                let (x, y) = (base_x + lx, base_y + ly);
-                for dir in [
-                    Direction::North,
-                    Direction::East,
-                    Direction::South,
-                    Direction::West,
-                ] {
-                    if byte & (1 << dir.index()) == 0 {
-                        continue;
-                    }
-                    let (dx, dy) = dir.delta();
-                    self.terrain
-                        .tiles
-                        .entry((x + dx, y + dy, GROUND))
-                        .or_insert_with(|| [false; 4]);
-                }
-            }
-        }
-
-        // Pass 3: a zero byte closes all four outgoing edges of a tile that
-        // is already known (this import's pass 1/2, or a prior import). An
-        // unknown tile is left undeclared: zero proves nothing.
+        // Pass 2 (flood fill): a zero byte is "no data", not a closed
+        // tile. The bake only writes masks for collision-relevant squares,
+        // so open ground next to a nonzero byte has byte 0 — but an open
+        // edge claiming entry into such a tile proves it is walkable.
+        // Declare every zero-byte tile reached by an open edge fully open
+        // and propagate from it. This used to materialise inferred
+        // neighbours with all edges closed (and Pass 3 re-closed them),
+        // trapping players on the one-tile ring around the district:
+        // enterable, never exitable. Genuine closed tiles have a nonzero
+        // byte with the facing bit clear, and no neighbour ever claims an
+        // open edge into them, so the flood never enters one. Tiles
+        // declared by Pass 1 (or a prior import) are never overwritten.
+        // Every neighbour coordinate was validated above.
+        let mut queue: VecDeque<(i32, i32, i32)> = VecDeque::new();
         for ly in 0..8i32 {
             for lx in 0..8i32 {
                 if mask[(ly * 8 + lx) as usize] != 0 {
+                    queue.push_back((base_x + lx, base_y + ly, GROUND));
+                }
+            }
+        }
+        while let Some((x, y, z)) = queue.pop_front() {
+            let edges = self.terrain.tiles[&(x, y, z)];
+            for dir in [
+                Direction::North,
+                Direction::East,
+                Direction::South,
+                Direction::West,
+            ] {
+                if !edges[dir.index()] {
                     continue;
                 }
-                let (x, y) = (base_x + lx, base_y + ly);
-                if let Some(edges) = self.terrain.tiles.get_mut(&(x, y, GROUND)) {
-                    *edges = [false; 4];
+                let (dx, dy) = dir.delta();
+                let next = (x + dx, y + dy, z);
+                // Flood only inside this chunk: tiles in neighbouring
+                // chunks are owned by their own import (or already
+                // declared by a prior one), and expanding past the chunk
+                // boundary would never terminate.
+                if !(base_x..base_x + 8).contains(&next.0)
+                    || !(base_y..base_y + 8).contains(&next.1)
+                    || self.terrain.tiles.contains_key(&next)
+                {
+                    continue;
                 }
+                self.terrain.tiles.insert(next, [true; 4]);
+                queue.push_back(next);
             }
         }
 
@@ -1446,6 +1521,84 @@ mod movement_diagnostics {
         ));
     }
 
+    #[test]
+    fn all_zero_chunk_is_open_ground() {
+        let mut w = World::new();
+        w.import_chunk_walk_mask(0, 0, &[0u8; 64]).unwrap();
+        for x in 0..8 {
+            for y in 0..8 {
+                assert!(w.tile_exists(x, y, 0));
+                for dir in [Direction::North, Direction::East, Direction::South, Direction::West] {
+                    assert_eq!(w.edge_open(x, y, 0, dir), Some(true), "{x},{y} {dir:?}");
+                }
+            }
+        }
+        let h = w.spawn(EntityKind::Player, (3, 0, 0)).unwrap();
+        assert_eq!(w.step(h, Direction::East).unwrap().tile, (4, 0, 0));
+        assert_eq!(w.step(h, Direction::South).unwrap().tile, (4, 1, 0));
+    }
+    #[test]
+    fn zero_byte_reached_by_open_edge_is_open_ground() {
+        // Like the 21-59 session: columns 0-1 of a nonzero chunk are all
+        // zero, but the open ground beside them claims entry. The zero
+        // tiles must flood-fill open, not become closed sinks.
+        let mut w = World::new();
+        let mut mask = [0u8; 64];
+        for ly in 0..8 { for lx in 2..8 { mask[ly * 8 + lx] = 0x0f; } }
+        w.import_chunk_walk_mask(0, 0, &mask).unwrap();
+        assert_eq!(w.edge_open(1, 2, 0, Direction::East), Some(true));
+        assert_eq!(w.edge_open(0, 2, 0, Direction::East), Some(true));
+        let h = w.spawn(EntityKind::Player, (2, 2, 0)).unwrap();
+        assert_eq!(w.step(h, Direction::West).unwrap().tile, (1, 2, 0));
+        assert_eq!(w.step(h, Direction::West).unwrap().tile, (0, 2, 0));
+        assert_eq!(w.step(h, Direction::East).unwrap().tile, (1, 2, 0));
+    }
+    #[test]
+    fn interior_zero_tile_with_no_incoming_claim_stays_undeclared() {
+        // A zero byte surrounded by nonzero tiles whose facing bits are
+        // all clear is a genuine closed tile: the flood must not enter it.
+        let mut w = World::new();
+        let mut mask = [0x0f; 64];
+        mask[9] = 0; // centre (1,1)
+        mask[1] = 0x0b; // (1,0): south closed
+        mask[17] = 0x0e; // (1,2): north closed
+        mask[8] = 0x0d; // (0,1): east closed
+        mask[10] = 0x07; // (2,1): west closed
+        w.import_chunk_walk_mask(0, 0, &mask).unwrap();
+        assert!(!w.tile_exists(1, 1, 0));
+        let h = w.spawn(EntityKind::Player, (1, 0, 0)).unwrap();
+        assert!(matches!(w.step(h, Direction::South), Err(StepError::NoTerrain { .. })));
+    }
+    #[test]
+    fn open_ground_chunk_heals_inferred_ring_tile() {
+        // District chunk (0,0) fully open; its south edge infers (7,8) as a
+        // closed sink. Importing the all-zero chunk (0,1) must reopen it.
+        let mut w = World::new();
+        w.import_chunk_walk_mask(0, 0, &[0x0f; 64]).unwrap();
+        for (cx, cy) in [(0, 1), (1, 0), (1, 1)] {
+            w.import_chunk_walk_mask(cx, cy, &[0u8; 64]).unwrap();
+        }
+        let h = w.spawn(EntityKind::Player, (7, 8, 0)).unwrap();
+        assert_eq!(w.step(h, Direction::North).unwrap().tile, (7, 7, 0));
+        assert_eq!(w.step(h, Direction::South).unwrap().tile, (7, 8, 0));
+        assert_eq!(w.step(h, Direction::East).unwrap().tile, (8, 8, 0));
+    }
+    #[test]
+    fn occupied_source_tile_can_still_be_left() {
+        let (mut w, h) = square();
+        for (x, y, dir) in [
+            (0, 0, Direction::East), (0, 0, Direction::South),
+            (1, 0, Direction::South), (0, 1, Direction::East),
+        ] { w.set_edge_open(x, y, 0, dir, true); }
+        // A footprint on the tile the entity stands on must not pin it:
+        // the destination is what matters for a crossing.
+        w.set_footprint((9, 9), vec![(0, 0, 0)]);
+        assert_eq!(w.step(h, Direction::East).unwrap().tile, (1, 0, 0));
+        // Entering an occupied tile is still refused.
+        w.publish_replacement(h, (0, 0, 0));
+        w.set_footprint((9, 9), vec![(1, 0, 0)]);
+        assert!(matches!(w.step(h, Direction::East), Err(StepError::ClosedEdge { .. })));
+    }
     #[test]
     fn excluded_edge_and_height_mismatch_are_reported() {
         let (mut w, h) = square();

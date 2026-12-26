@@ -5,7 +5,7 @@ use super::network_frame::PacketOutcome;
 use crate::application::Authorization;
 use crate::outbox::MovementStatus;
 use crate::player::{MovementPolicy, WALK_STEP_MS};
-use crate::world::{WALK_CHUNKS, WALK_RADIUS};
+use crate::world::{StepBlock, WALK_CHUNKS, WALK_RADIUS};
 use crate::session::PeerAddr;
 
 impl Record {
@@ -302,6 +302,9 @@ impl WorldHost<'_> {
                 let dy = sample.y.floor() - authoritative.1 as f32;
                 let dz = sample.z - authoritative.2 as f32;
                 eprintln!("Movement blocked: reason={reason:?} dx={dx} dy={dy} dz={dz} elapsed_ms={elapsed_ms}");
+                if let StepBlock::ClosedEdge { from, dir } = reason {
+                    eprintln!("  crossing: {}", self.app.world().explain_crossing(from, dir));
+                }
             }
             if let MovementStatus::Moved { from, to } = result.status {
                 let pos = standing(&self.app, to)?;
