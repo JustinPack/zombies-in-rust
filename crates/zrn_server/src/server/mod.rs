@@ -995,7 +995,7 @@ impl Host<'_> {
         if let [134, 0, kind @ (120 | 122 | 197), rest @ ..] = frame {
             let tx = rest.first().copied().unwrap_or(0);
             let action = if *kind == 122 && rest.len() >= 5 && rest[1] == 1 {
-                let mut b = &rest[4..];
+                let b = &rest[4..];
                 if b.len() >= 2 {
                     let n = usize::from(u16::from_be_bytes([b[0], b[1]]));
                     if b.len() >= 2 + n {
@@ -1161,6 +1161,13 @@ impl Host<'_> {
         {
             // Packet 120 checks each endpoint against the passenger lease.
             // Movement and on-foot timed actions remain unavailable here.
+            // Log so a stale seat (actions silently swallowed) is visible.
+            eprintln!(
+                "Vehicle gate: kind={} len={} occupied={:?}",
+                frame[2],
+                frame.len(),
+                self.fleet.occupied(self.live[i].link)
+            );
             return Ok(PacketOutcome::Accepted);
         }
         if before.is_some() && self.world.inventory.is_none() && self.world.pack.items.radios.is_some() {
@@ -1231,6 +1238,9 @@ impl Host<'_> {
         }
         if matches!(frame, [134, 0, 19 | 120, ..] | [134, 0, 122 | 123, _, 1, ..]) {
             self.live[i].cancel_consolidation(true);
+        }
+        if self.context_door_request(i, frame)? {
+            return Ok(PacketOutcome::Accepted);
         }
         if matches!(frame, [134, 0, 121 | 122, ..]) && self.meal_request(i, frame, ms)? {
             eprintln!("Dispatch claimed: kind=122 handler=meal_request");

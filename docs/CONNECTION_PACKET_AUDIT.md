@@ -1,5 +1,9 @@
 # Player connection packet review
 
+Historical review: the newer progress section in `MASTER.md` supersedes the
+session-specific PlayerHit and movement findings below. Consult that section
+for live-verified behavior and the current open issues.
+
 Scope: source review of the connection lifecycle, with focused regression tests.
 This is not a claim that every gameplay packet is implemented or that a stock
 client session has passed after these changes.
@@ -48,7 +52,8 @@ client session has passed after these changes.
   queue-disabled behavior. It is not a whole-server or client integration test.
 - `cargo check -p zrn_server --offline --release` with the owner's LTO,
   codegen-unit, incremental and optimization overrides: passed with **no
-  warnings** (7m 33s). A test-enabled check of the final edits is pending.
+  warnings** (7m 33s). The test-enabled check also passed without diagnostics
+  (11m 37s including time waiting for the first check).
 - The registry audit still reports 303 stock packet IDs, 178 with direct Rust
   references, and no PacketKind ID mismatches. References are not proof that a
   packet's behavior is complete.

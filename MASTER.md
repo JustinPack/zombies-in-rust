@@ -13,6 +13,7 @@ Double-click **[Start-Zomboid.cmd](Start-Zomboid.cmd)** for the server and clien
 | Check the selected build, world fingerprint and installed client without launching | `.\Start-Zomboid.cmd --check` |
 | Start just the server, without requiring a game installation | `.\Start-Zomboid.cmd --server-only` |
 | Start or reuse this server and open the client | `.\Start-Zomboid.cmd` |
+| Same, against a different database (e.g. clean characters) | `.\Start-Zomboid.cmd --db fresh.sqlite` |
 | Save and shut down this server | `.\Start-Zomboid.cmd --stop` |
 
 **Address** is `127.0.0.1:61853` over UDP. The previous world uses 61852. The new launcher has its own PID tracking, client cache, deployment and logs. It refuses a conflicting listener. Enter closes the interactive launcher while the host continues running. Typing `STOP` at its prompt requests a graceful shutdown. Closing the client alone leaves the host running.
@@ -85,14 +86,107 @@ To preserve progress, stop this server gracefully before copying the entire runt
 
 To restore the original baseline, verify `baseline\Restore-Rustoid.zip` against `baseline\Restore-Rustoid.zip.sha256` with `Get-FileHash`. Extract into an **empty sibling directory**, stop any previous host on 61853 and launch from the extracted root. The ZIP includes the source, launcher, offline cache, references, executable and starting world. The archive excludes itself and its external checksum. The initial file hashes in `baseline/SHA256SUMS.txt` describe the starting files and will differ after edits or play.
 
-## Next development work
+## Progress — updated 2026-12-26 (evening)
 
-The release executable matches the one used in the 20:55:30 session. That session reached active gameplay and processed one attack report. The copied source and runtime have not been rebuilt or played as part of this transfer.
+Current deployed build: `145b8895ad1bd825eb03709e913cebd0e785a8221d1c3fdf4f1af529ad8ede8f`
+(`runtime/launcher-native.exe`, verified identical to `target/release/zomboid-rust-native.exe`).
+21 `zrn_server` lib tests pass. Fast build command (use this one):
 
-Runtime validation status: source changes are in place for explicit packet outcomes, container fallback handling, authoritative PlayerHit (152), stock client actions (16/18, 23, 29, 124, 174, 175, 178/179), and structured diagonal movement diagnostics. The combat wire codec follows the variable nested hit layout instead of assuming a fixed 93-byte frame. Cargo build/check/test has not been run; these changes still need compilation, regression fixtures and a live session replay against the prepared world. The runtime database and baseline executable were not edited.
+```
+cargo build -r --timings --config "profile.release.lto='off'" --config "profile.release.codegen-units=64" --config "profile.release.incremental=true" --config "profile.release.opt-level=1"
+```
 
-1. **Validate PlayerHit, packet 152, live.** The receive route and authoritative weapon/zombie resolution are implemented, with server-owned zombie health and lifecycle updates, exertion, weapon condition and population publication. Verify exact stock reply parity and condition persistence on a stopped-world copy.
-2. **Use movement diagnostics to identify the blocked diagonal edge.** `Movement blocked` now carries a structured `StepBlock` reason from `checked_leg`/`step_window_detailed` through loading.rs. The two-path diagonal rule and stair checks remain intact; no acceptance rule was relaxed. Reproduce with the diagnostic reason before changing any terrain, door, stair or claim rule.
-3. **Keep changes isolated.** Preserve local-only access, authenticated account binding and server ownership of movement, items and combat. Avoid logging packet payloads or secrets. Use a separate stopped-world copy for destructive experiments.
+then copy `target/release/zomboid-rust-native.exe` over `runtime/launcher-native.exe`.
+`Build-Server.cmd fast` does the same and deploys. Enabling/disabling stock packs changes
+the pack identity, so run `rebind` on each database afterwards (`demo.sqlite`, `fresh.sqlite`).
+
+### Fixed and live-verified
+
+- **PlayerHit kick (packet 152):** the wire codec skipped `Player.hitList`, desyncing every
+  field after `AttackVars`; unarmed sentinel `-1` also rejected. Both fixed; sessions no
+  longer disconnect on attack reports.
+- **Movement on open ground:** all-zero terrain chunks are now open ground, and zero-byte
+  tiles inside non-zero chunks flood-fill open from neighbouring open edges (bounded to
+  the chunk). Diagonal rule (both cardinal paths) and stair checks unchanged. Player
+  confirmed fluid movement.
+- **Container access:** adjacency fallback is now distance-only (Chebyshev ≤ 1, diagonals
+  included) — the walk-mask edge onto a furniture tile is closed by occupancy, not a wall.
+  Multi-container objects register one site per compartment; fridge/freezer cooling sites
+  register via `stock-items/refrigeration.txt` generated by `tools/generate-stock-packs.py`.
+- **Stock packs:** `stock-items` (pinned verbatim game scripts) and `stock-loot` (pinned
+  distribution Lua) are generated into `runtime/world/`. Startup now prints
+  `Modes: items_enabled=true inventory_catalog=false picker=true`. `RoomGeometry::load`
+  no longer blocks the picker when `stock-rooms/*.lotheader` (offline lot bake) is absent
+  — loot rolls without zone/room forcing.
+- **Fresh characters:** `runtime/fresh.sqlite` enrolled with Headless_Amber and
+  Headless_Green (bcrypt hashes generated with the Python 3.12 `bcrypt` package; the
+  server executable's `init`/`add` still require a 60-char `$2…` hash on stdin — no
+  in-server bcrypt by design). Launch with `.\Start-Zomboid.cmd --db fresh.sqlite`.
+  `--db` must come first and name a `.sqlite` file directly inside `runtime/`.
+- **Diagnostics:** named denial logs for access/plan/changes/ground/dispatch/vehicle-gate,
+  a `Site registered:` dump for spawn chunks, and the opt-in verbatim frame recorder
+  (`ZR_DEBUG_FRAMES=1` in the server's environment; appends to `runtime/debug-frames.log`).
+  Packet layouts were verified against decompiled 42.22.2 `.class` files in
+  `reference/decomp/` (ItemTransactionPacket, RequestItemsForContainerPacket,
+  ContainerID, ConnectionPlayer).
+- **Eating:** `ISEatFoodAction` (packet 122) now reaches `meal_request`; a fridge take
+  after packet 134 succeeds.
+
+### Open issues (next session)
+
+1. **Counter take fails: `item_not_in_site key=2546 item=1965169194 in_site=3 have=[448898756, 515163368, 991877982]`.**
+   The client takes an item from chunk-baked container contents without first sending
+   packet 134, but `BoxSite::import` silently drops groups whose kind it cannot
+   determine, so the server's set differs from what the client shows. Fix: keep a
+   placeholder for unknown-kind groups (or fail the import loudly), so published ids
+   match the chunk. The `have=[…]` log is already in place.
+2. **Floor drop at spawn: `Ground denied: reason=choose_drop`** — `choose_drop` returns
+   `Some(tile)` but `Plan::bind_tile` then returns `None` silently (pile/view mismatch
+   or `slot.initial != 0` with no current pile). Add a diagnostic to `bind_tile`.
+3. **`ISTakeWaterAction` (sink/tap/rain-barrel drinking, packet 122) falls through to
+   the `timed_action` catch-all and is rejected.** Frame decoded: table is
+   `character`, `item=null`, `waterObject=(slot 5, 10767, 10267, z=1)`,
+   `waterTaintedCL=false`. Implement as a thirst-grant action (no item consumed).
+4. **`ISOpenCloseDoor` (context-menu doors, packet 122) also falls through to the
+   catch-all.** Route it through the same `change_door` path as packet 197 `sync_door`
+   once its table layout is confirmed from a captured frame.
+5. **`ISWaitWhileGettingUp` (packet 122, passive, duration -1) hits the catch-all.**
+   Harmless so far; accept it as a no-op if it proves noisy.
+6. **Noise:** ~200-500 `Access denied: reason=not_adjacent` lines per join come from
+   internal sweeps (`stats.rs`, `temperature.rs`) calling `BoxSite::access`, not from
+   client packets. Gate the log to client-driven paths or demote it.
+7. **Procedural loot depth:** without `stock-rooms/*.lotheader` there is no zone/room
+   forcing; and `newtiledefinitions.tiles` / `WorldFiller.lua` overlays are absent.
+   Obtain the lot bake outputs if room-accurate loot is wanted.
+8. **`init`/`add` still need a bcrypt hash on stdin.** The client computes bcrypt
+   client-side, so plain-password enrollment would require a bcrypt implementation
+   in-server (no crate is vendored offline). Python `bcrypt` is the current workaround.
+
+### Follow-up source changes (not yet live-verified)
+
+- Unknown-kind container groups now log the tile, item and registry and fail
+  that container import instead of registering a misleading partial item set.
+  This selects the explicit-failure alternative in issue 1; unknown items are
+  not yet transferable and the counter-take case still needs a client retest.
+- Floor `Plan::bind_tile` now reports missing floor slots and the initial,
+  current-pile and observed-view state on a binding mismatch (issue 2).
+- Captured `ISOpenCloseDoor` requests for ordinary registered doors now use
+  `sync_door`, including its reach, visibility, lock, persistence and replication
+  checks. Completed transaction IDs are remembered to prevent duplicate toggles.
+  Compound panel/swing-door action routing still needs implementation.
+- The captured `ISWaitWhileGettingUp` constructor is accepted as a passive no-op
+  after exact table and sender validation. It grants no character state.
+- Expected `not_adjacent` access logs are now opt-in through
+  `ZR_DEBUG_ACCESS_DISTANCE=1`; other access diagnostics remain enabled.
+- Two captured-door parser tests pass in an isolated harness using the production
+  parser. These do not verify world mutation or a live client session.
+- World-source drinking remains open. Inventory liquid consumption has an
+  authoritative quantity ledger, but sinks and barrels need corresponding
+  source binding, quantity/taint handling and persistence before granting thirst.
+- The requested fast release build passed. The initial build took 10m 09s;
+  after removing two additional unused-code warnings, the incremental rebuild
+  passed in 23.41s with no warnings. Output:
+  `target/release/zomboid-rust-native.exe`. No deployment or restart was performed;
+  the launcher selects this executable on the next fresh server start.
 
 See [server usage](docs/SERVER_USAGE.md) for CLI and pack maintenance, [threading](docs/THREADING.md) for execution ownership and [split notes](docs/SPLIT_NOTES.md) for the earlier conversion. Use this document and the current manifests for the active workspace. There is no need to re-enroll the copied accounts or regenerate this world.

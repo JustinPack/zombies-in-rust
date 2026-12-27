@@ -828,11 +828,10 @@ impl RoomGeometry {
     pub(in crate::server) fn load(base: &Path, loot: bool) -> io::Result<Self> {
         let path = base.join("stock-rooms");
         if !path.try_exists()? {
-            if loot {
-                return Err(io::Error::other(
-                    "stock-loot requires authenticated stock-rooms",
-                ));
-            }
+            // Without the offline lot bake there is no room geometry;
+            // the picker still rolls procedural distributions, just
+            // without zone/room forcing. `loot` no longer gates this.
+            let _ = loot;
             return Ok(Self::default());
         }
         let mut metadata = RoomData::default();

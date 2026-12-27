@@ -81,13 +81,42 @@ impl Changes {
                 change.sites.insert(key, s.items.clone());
             }
             let mut item = if let Some(id) = leg.source_bag {
-                change.bags.take(&w.storage, id, leg.item)?
+                match change.bags.take(&w.storage, id, leg.item) {
+                    Some(v) => v,
+                    None => {
+                        eprintln!("Changes denied: reason=bag_take_failed bag={} item={}", id, leg.item);
+                        return None;
+                    }
+                }
             } else if let Some(key) = leg.from {
                 change.looted.insert(key);
-                change.sites.get_mut(&key)?.remove(&leg.item)?
+                let site_items = match change.sites.get_mut(&key) {
+                    Some(items) => items,
+                    None => {
+                        eprintln!("Changes denied: reason=site_not_bound key={key} item={}", leg.item);
+                        return None;
+                    }
+                };
+                match site_items.remove(&leg.item) {
+                    Some(removed) => removed,
+                    None => {
+                        let have: Vec<i32> = site_items.keys().copied().collect();
+                        eprintln!("Changes denied: reason=item_not_in_site key={key} item={} in_site={} have={have:?}", leg.item, site_items.len());
+                        return None;
+                    }
+                }
             } else if leg.source_floor.is_some() {
-                let tile = *q.floor_claims.get(&leg.item)?;
-                change.ground.take(tile, leg.item, &mut change.edits)?
+                let Some(&tile) = q.floor_claims.get(&leg.item) else {
+                    eprintln!("Changes denied: reason=no_floor_claim item={}", leg.item);
+                    return None;
+                };
+                match change.ground.take(tile, leg.item, &mut change.edits) {
+                    Some(v) => v,
+                    None => {
+                        eprintln!("Changes denied: reason=ground_take_failed tile={tile:?} item={}", leg.item);
+                        return None;
+                    }
+                }
             } else {
                 if !p.known_keys.contains(&leg.item) {
                     eprintln!("Changes denied: reason=unknown_key item={}", leg.item);
@@ -107,10 +136,20 @@ impl Changes {
                     change.edits.insert(key, 0);
                     personal.worn[slot] = None;
                 }
-                let token = personal
+                let Some(token) = personal
                     .iter()
-                    .find_map(|(&t, (id, _))| (*id == leg.item).then_some(t))?;
-                let (_, group) = personal.remove(&token)?;
+                    .find_map(|(&t, (id, _))| (*id == leg.item).then_some(t))
+                else {
+                    eprintln!("Changes denied: reason=item_not_personal item={}", leg.item);
+                    return None;
+                };
+                let (_, group) = match personal.remove(&token) {
+                    Some(pair) => pair,
+                    None => {
+                        eprintln!("Changes denied: reason=personal_remove_failed item={}", leg.item);
+                        return None;
+                    }
+                };
                 let control = match token {
                     Issued::Material(id, kind, _) | Issued::Bag(id, kind, ..) => {
                         Control(23, id, kind)

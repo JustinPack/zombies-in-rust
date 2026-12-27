@@ -1072,6 +1072,15 @@ impl Host<'_> {
             eprintln!("Transfer denied: tx={tx} reason=bind_actor");
             return Ok(false);
         };
+        // Reject/cancel has only tx and state; it is not a truncated Request.
+        // Resolve it before attempting the request's ConnectionPlayer field.
+        if b == [tx, REJECTED] {
+            if let Some(at) = self.live[i].transactions.pending.iter()
+                .position(|pending| pending.request.tx == tx) {
+                self.live[i].cancel_at(at, false);
+            }
+            return Ok(true);
+        }
         let parsed = Batch::parse(&self.world, &self.live[i], b);
         if parsed.is_none() {
             eprintln!(
@@ -1090,9 +1099,6 @@ impl Host<'_> {
             if parsed.as_ref() != Some(&p.transactions.pending[at].request) {
                 p.cancel_at(at, b != [tx, REJECTED]);
             }
-            return Ok(true);
-        }
-        if b == [tx, REJECTED] {
             return Ok(true);
         }
         let Some(request) = parsed else {

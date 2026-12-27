@@ -4,6 +4,7 @@ use super::*;
 use ring::digest::{Context, SHA256};
 use std::io::Read;
 mod animal;
+mod weapon;
 mod device;
 mod eyewear;
 mod radio;
@@ -42,6 +43,7 @@ pub(in crate::server) struct Definitions {
     foods: bool,
     wild: Option<food::wild::WildSelection>,
     drainables: bool,
+    weapons: bool,
     pub(in crate::server) radios: Option<radio::Catalog>,
     animals: Option<animal::Catalog>,
     issues: Option<newspaper::Issues>,
@@ -1675,13 +1677,25 @@ impl Definitions {
         }
         let radios = radio::Catalog::load(&dir, &mut files)?;
         let animals = animal::Catalog::load(&dir, &mut files)?;
+        let weapons = dir.join("weapon.txt").try_exists()?;
+        if weapons {
+            let mut data = String::new();
+            std::fs::File::open(dir.join("weapon.txt"))?.take(8 << 20).read_to_string(&mut data)?;
+            let digest = ring::digest::digest(&SHA256, data.as_bytes());
+            if !digest.as_ref().iter().enumerate().all(|(i, byte)|
+                u8::from_str_radix(&weapon::PIN[2*i..2*i+2], 16) == Ok(*byte)) {
+                return Err(io::Error::other("stock-items: unexpected weapon definitions"));
+            }
+            files.push(data);
+        }
         let sources = SOURCES
             .into_iter()
             .chain(enabled.then_some("container"))
             .chain(foods.then_some("food"))
             .chain(drainables.then_some("drainable"))
             .chain(radios.is_some().then_some("radio"))
-            .chain(animals.is_some().then_some("animal"));
+            .chain(animals.is_some().then_some("animal"))
+            .chain(weapons.then_some("weapon"));
         let mut names = HashMap::new();
         for (source, data) in sources.zip(&files) {
             // Pinned generated grammar. Ambiguous names and component-bearing
@@ -1987,6 +2001,7 @@ impl Definitions {
             .filter(Self::enabled)
             .ok_or_else(|| io::Error::other("stock-items: invalid world item dictionary"))?;
         result.stock_loot = loot;
+        result.weapons = weapons;
         result.containers = enabled;
         result.foods = foods;
         if let Some(selection) = wild {
@@ -2162,6 +2177,10 @@ impl Definitions {
         h.update(b"stock-items-v1");
         h.update(&prior);
         h.update(PIN.as_bytes());
+        if self.weapons {
+            h.update(b"stock-weapons-v1");
+            h.update(weapon::PIN.as_bytes());
+        }
         if self.containers {
             h.update(b"stock-containers-v1");
             h.update(CONTAINERS.as_bytes());
@@ -2931,6 +2950,7 @@ impl Definitions {
                 || definition.radio.is_some()
                 || definition.media_category.is_some() && self.recordings.is_some() && bits & 4194304 != 0
                 || definition.family == "animal"
+                || definition.family == "weapon"
                 || definition.drain.is_some()
                 || definition.food.is_some()
                 || definition.book.is_some()
@@ -3133,6 +3153,7 @@ impl Definitions {
         } else {
             None
         };
+        if definition.family == "weapon" && !weapon::valid(b) { return None; }
         Some(ItemState {
             animal,
             wet_cooldown,
@@ -3175,6 +3196,28 @@ impl Definitions {
         })
     }
 }
+#[cfg(test)]
+mod baked_weapon_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires the local prepared world and pinned stock packs"]
+    fn rolling_pin_keeps_its_saved_image_and_script_weight() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/world");
+        let bytes = std::fs::read(dir.join("stock-world.data")).unwrap();
+        let assets = crate::server::stock::Assets::decode(&bytes).unwrap();
+        let definitions = Definitions::load(&dir, assets.dictionary()).unwrap();
+        let hex = "05e2ff75221a2a400200200000000000018002193f8ccccd3e4ccccd3f0000003f2b851f0000000000000000";
+        let body: Vec<u8> = hex.as_bytes().chunks_exact(2).map(|pair|
+            u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect();
+        assert_eq!(definitions.registry("Base.RollingPin"), Some(1506));
+        assert_eq!(definitions.kind(&body), Some(ORDINARY + 1500));
+        let state = definitions.describe(&body).unwrap();
+        assert_eq!(state.definition.name, "RollingPin");
+        assert_eq!(state.condition, 8);
+        assert_eq!(state.weight, 1500);
+    }
+}
+
 fn recipe_title(d: &Definition) -> Option<String> {
     let book = d.book.as_ref()?;
     (d.simple && d.loot.recipe_magazine && d.family == "literature"

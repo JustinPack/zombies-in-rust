@@ -565,14 +565,6 @@ struct Request {
     pickup: bool,
 }
 impl Request {
-    fn parse(b: &[u8]) -> Option<Self> {
-        Self::parse_with(b, |object| {
-            DIRECTORY
-                .iter()
-                .find(|e| e.wire() == *object)
-                .map(|e| e.key)
-        })
-    }
     fn parse_with(b: &[u8], lookup: impl FnOnce(&[u8; 14]) -> Option<u16>) -> Option<Self> {
         if b.len() != 30 || b[0] == 0 || TransactionState::decode(b[1])? != TransactionState::Request
             || b[2..8] != [0, 0, 0, 0, 0, 1] || b[29] != 0

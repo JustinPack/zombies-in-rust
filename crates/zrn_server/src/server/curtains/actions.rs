@@ -4,6 +4,7 @@ use super::*;
 mod build;
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
+    Door,
     Boards(doors::Work),
     Toggle,
     Remove,
@@ -21,7 +22,7 @@ impl Action {
     }
     fn duration(self) -> u64 {
         match self {
-            Self::Toggle => 0,
+            Self::Toggle | Self::Door => 0,
             Self::Boards(doors::Work::Legacy) => 2000,
             Self::Boards(_) => 4000,
             Self::Laundry(_) => 20,
@@ -83,6 +84,7 @@ impl Request {
             b"ISBarricadeAction" => Action::Boards(doors::Work::Legacy),
             b"ISUnbarricadeAction" => Action::Boards(doors::Work::Remove),
             b"ISOpenCloseCurtain" => Action::Toggle,
+            b"ISOpenCloseDoor" => Action::Door,
             b"ISRemoveSheetAction" => Action::Remove,
             b"ISAddSheetAction" => Action::Add,
             b"ISToggleClothingWasher" => Action::Laundry(true),
@@ -156,6 +158,32 @@ fn response(packet: u8, tx: u8, state: u8, who: i16) -> Vec<u8> {
     let mut f = vec![134, 0, packet, tx, state];
     f.extend(who.to_be_bytes());
     f
+}
+
+#[cfg(test)]
+mod context_door_tests {
+    use super::*;
+    fn captured() -> Vec<u8> {
+        let hex = "05010000000f49534f70656e436c6f7365446f6f72000000000002010009636861726163746572080000000100046974656d0701000300002a100000281b00";
+        hex.as_bytes().chunks_exact(2).map(|pair|
+            u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect()
+    }
+    #[test]
+    fn captured_door_constructor_is_bound_to_sender() {
+        let body = captured();
+        let request = Request::parse(&body, 0).unwrap();
+        assert!(request.action == Action::Door);
+        assert_eq!(request.site, ((10768, 10267, 0), 3));
+        assert_eq!(request.tx, 5);
+        assert!(Request::parse(&body, 4).is_none());
+    }
+    #[test]
+    fn door_constructor_rejects_truncation_and_trailing_bytes() {
+        let mut body = captured();
+        for end in 0..body.len() { assert!(Request::parse(&body[..end], 0).is_none()); }
+        body.push(0);
+        assert!(Request::parse(&body, 0).is_none());
+    }
 }
 impl Request {
     fn reply(self, state: u8, who: i16) -> Vec<u8> {
@@ -296,6 +324,29 @@ impl WorldHost<'_> {
     }
 }
 impl Host<'_> {
+    pub(in crate::server) fn context_door_request(&mut self, i: usize, frame: &[u8]) -> io::Result<bool> {
+        let [134, 0, 122, body @ ..] = frame else { return Ok(false) };
+        let Some(who) = self.live[i].active() else { return Ok(false) };
+        let Some(request) = Request::parse(body, who.online()).filter(|r| r.action == Action::Door)
+            else { return Ok(false) };
+        if let Some(&(prior, done)) = self.live[i].actions.recent.iter().find(|(r, _)| r.tx == request.tx) {
+            self.live[i].notify(request.reply(if prior == request && done { 3 } else { 0 }, who.online()));
+            return Ok(true);
+        }
+        if self.live[i].actions.pending.is_some() || self.live[i].out.len() + 4 >= MAX_NOTIFICATIONS {
+            self.live[i].notify(request.reply(0, who.online()));
+            return Ok(true);
+        }
+        let done = self.toggle_context_door(i, request.site)?;
+        self.live[i].actions.remember(request, done);
+        if done {
+            let mut accepted = request.reply(2, who.online());
+            accepted.extend(0u64.to_be_bytes());
+            self.live[i].notify(accepted);
+        }
+        self.live[i].notify(request.reply(if done { 3 } else { 0 }, who.online()));
+        Ok(true)
+    }
     pub(in crate::server) fn timed_action(
         &mut self,
         i: usize,
@@ -307,6 +358,20 @@ impl Host<'_> {
         let Some(id) = p.active() else { return false };
         let Some(&tx) = b.first() else { return false };
         let who = id.online();
+        // Passive client animation wait: it grants no world or player state.
+        // Validate the exact captured constructor and connection-bound actor.
+        if packet == 122 && tx != 0 && let Some(mut tail) = b.get(1..).and_then(|b| b.strip_prefix(&[1, 0, 0])) {
+            if text(&mut tail) == Some(b"ISWaitWhileGettingUp")
+                && text(&mut tail).is_some_and(|name| name.len() <= 128)
+                && tail.strip_prefix(b"\0\0\0\x01\x01\0\x09character\x08")
+                    .is_some_and(|actor| actor == [who.to_be_bytes()[0], who.to_be_bytes()[1], 0]) {
+                let mut accepted = response(122, tx, 2, who);
+                accepted.extend(0u64.to_be_bytes());
+                p.notify(accepted);
+                p.notify(response(122, tx, 3, who));
+                return true;
+            }
+        }
         if b == [tx, 0, 0, 0] {
             if p.actions.pending.is_some_and(|a| a.r.tx == tx) {
                 p.cancel_action(false);

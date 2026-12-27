@@ -54,6 +54,29 @@ const FIRST: u16 = 256;
 // pages. Leave room for the enclosing address, metadata and terrain patch.
 const SITE_BYTES: usize = 56 * 1024;
 const LIMIT: usize = SITE_BYTES / groups::MIN_GROUP;
+#[cfg(test)]
+mod baked_container_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires the local prepared world and pinned stock packs"]
+    fn baked_counter_retains_rolling_pin_as_a_transferable_item() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/world");
+        let bytes = std::fs::read(dir.join("stock-world.data")).unwrap();
+        let fingerprint = ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref().try_into().unwrap();
+        let pack = Prepared::load(&dir, fingerprint).unwrap();
+        let (file, body) = pack.snapshot().unwrap();
+        let map = pack.index_map(&body, file).unwrap();
+        let storage = Storage::directory(&map, &pack).unwrap();
+        let address = wire::furniture((10767, 10267, 0), 4, 0);
+        let key = storage.lookup(&address).expect("counter must remain registered");
+        let site = storage.site(key).unwrap();
+        let item = site.items.get(&1965169194).expect("rolling pin must remain available");
+        assert_eq!(item.weight(), 1500);
+        assert_eq!(item.group[11..15], 1965169194i32.to_be_bytes());
+        assert!(storage.materials.contains_key(&1965169194));
+    }
+}
 const _: () = assert!(LIMIT < 1 << 12);
 pub(super) const BAG_SLOTS: usize = bags::MAX_TREE - 1;
 #[derive(Clone)]
@@ -279,10 +302,16 @@ impl BoxSite {
         // failures are otherwise indistinguishable silent Ok(true)s.
         macro_rules! deny {
             ($reason:expr) => {{
+                // Background temperature/stat sweeps routinely probe distant
+                // sites. Keep their expected adjacency misses opt-in.
+                static TRACE_DISTANCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if $reason != "not_adjacent" || *TRACE_DISTANCE.get_or_init(||
+                    std::env::var_os("ZR_DEBUG_ACCESS_DISTANCE").is_some()) {
                 eprintln!(
                     "Access denied: key={key} site={:?} here={here:?} reason={}",
                     self.tile, $reason
                 );
+                }
                 return false;
             }};
         }
@@ -334,8 +363,10 @@ impl BoxSite {
         // occupies the square, not because a wall separates the player
         // from the container, so requiring crossing_open here made
         // every container with a closed facing edge unlooted.
+        // Chebyshev distance 1 (cardinal or diagonal): the client
+        // opens containers from diagonal tiles too.
         if here == self.tile
-            || here.0.abs_diff(self.tile.0) + here.1.abs_diff(self.tile.1) == 1
+            || (here.0.abs_diff(self.tile.0) <= 1 && here.1.abs_diff(self.tile.1) <= 1)
         {
             if !p.downloads.received_chunk((here.0 / 8, here.1 / 8)) {
                 deny!("chunk_not_received")

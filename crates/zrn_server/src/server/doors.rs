@@ -663,6 +663,18 @@ impl Doors {
     }
 }
 impl Host<'_> {
+    pub(super) fn toggle_context_door(&mut self, i: usize, site: ((i32, i32, i32), u8)) -> io::Result<bool> {
+        let Some(who) = self.live[i].active() else { return Ok(false) };
+        let Some(&index) = self.world.doors.by_site.get(&site) else { return Ok(false) };
+        let door = &self.world.doors.openings[index];
+        if !door.layout.door { return Ok(false) }
+        let desired = Latch::unlocked(!door.state.open());
+        let frame = door.layout.frame(desired, who.online());
+        self.sync_door(i, &frame)?;
+        let changed = self.world.doors.openings[index].latch() == desired;
+        if changed { self.live[i].notify(frame); }
+        Ok(changed)
+    }
     pub(super) fn sync_door(&mut self, i: usize, frame: &[u8]) -> io::Result<bool> {
         let peer = &self.live[i];
         let Phase::Active { admission, .. } = peer.phase else {

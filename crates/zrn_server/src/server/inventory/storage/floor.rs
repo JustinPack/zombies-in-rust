@@ -861,12 +861,16 @@ pub(super) struct Plan(BTreeMap<Tile, Pile>);
 pub(super) fn reachable(w: &WorldHost<'_>, p: &Peer, here: Tile, tile: Tile) -> bool {
     if !w.permits_loot(p,tile) {return false}
     use crate::world::Direction::*;
-    if here.2 != tile.2 || !p.downloads.ground_visible(coord(tile)) || w.app.world().occupied(tile)
-    {
+    if here.2 != tile.2 || !p.downloads.ground_visible(coord(tile)) {
         return false;
     }
+    // The player's own tile is always reachable: furniture occupying
+    // it (e.g. a spawn square) must not block floor drops there.
     if here == tile {
         return true;
+    }
+    if w.app.world().occupied(tile) {
+        return false;
     }
     let edge = |a: Tile, b: Tile| {
         let dir = match (b.0 - a.0, b.1 - a.1) {
@@ -940,11 +944,20 @@ fn choose_drop(
         added.weight += weight;
         return Some(tile);
     }
+    eprintln!(
+        "choose_drop: no candidate here={here:?} slot_here={} reachable_here={} reserved_here={}",
+        w.map.floor_slot(here).is_some(),
+        reachable(w, p, here, here),
+        reserved.contains(&here),
+    );
     None
 }
 impl Plan {
     fn bind_tile(&mut self, w: &WorldHost<'_>, p: &Peer, tile: Tile) -> Option<()> {
-        let slot = w.map.floor_slot(tile)?;
+        let Some(slot) = w.map.floor_slot(tile) else {
+            eprintln!("Ground bind denied: tile={tile:?} reason=no_floor_slot");
+            return None;
+        };
         if let std::collections::btree_map::Entry::Vacant(entry) = self.0.entry(tile) {
             let current = w
                 .storage
@@ -956,7 +969,12 @@ impl Plan {
             let pile = match (current, seen) {
                 (Some(pile), Some(view)) if Arc::ptr_eq(view, &pile.view) => pile.clone(),
                 (None, None) if slot.initial == 0 => Pile::new(slot),
-                _ => return None,
+                _ => {
+                    eprintln!("Ground bind denied: tile={tile:?} reason=pile_view_mismatch initial={} current={} seen={} same_view={}",
+                        slot.initial, current.is_some(), seen.is_some(),
+                        current.zip(seen).is_some_and(|(pile, view)| Arc::ptr_eq(view, &pile.view)));
+                    return None;
+                }
             };
             entry.insert(pile);
         }
